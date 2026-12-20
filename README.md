@@ -1,1 +1,101 @@
 # Swift-ZIP
+
+Generic ZIP container technology for the document packages: reading, checking
+and writing ZIP archives with explicit profiles. Project rules, file system
+access and the contents of EPUB, DOCX or ODT stay with their owners.
+
+| Product | Needs | Use |
+|---|---|---|
+| `ZIPFormat` | Foundation only | Deterministic Store writer, the general writer, and the checked reader for stored entries. |
+| `ZIPDeflate` | `ZIPFormat`, system zlib | Deflate through zlib for reading and writing, and the `ZipArchive` facade that Swift-DocStudio's `ProjectArchive` offered. |
+
+## Profiles
+
+**Deterministic Store** (`ZIPFormat`, no zlib). `StoredZIPArchive.encode` writes the
+same bytes and throws the same failures as the `StoredZIPArchive` of
+Swift-Markdown-Engine and MarkDocs' `ExportPackageZIP`: entries in the given order,
+stored, 1 January 1980, UTF-8 names, no extra fields, no host attributes. The name
+and size profile can be passed explicitly. `ZIPWriter.write(_:options: .deterministic)`
+is the general form.
+
+```swift
+import ZIPFormat
+
+let epub = try ZIPWriter.write([
+    .file("mimetype", Data("application/epub+zip".utf8)),
+    .file("OEBPS/content.opf", opf),
+])
+let reader = try ZIPReader(data: epub)          // .stored profile
+let opfBytes = try reader.data(for: reader.entries[1])
+```
+
+**Store and Deflate** (`ZIPDeflate`). `ZIPReadProfile.storeAndDeflate` and
+`ZIPWriter.Options.storeAndDeflate` add zlib's raw Deflate. Deflate output depends on
+the zlib version, so only stored entries are byte-reproducible everywhere.
+
+```swift
+import ZIPDeflate
+
+let reader = try ZIPReader(ZIPFileSource(url: archiveURL), profile: .storeAndDeflate)
+for entry in reader.entries where entry.kind == .file {
+    var sink = MySink(entry.path)                // receives ≤ 64 KiB pieces
+    try reader.extract(entry, to: &sink)
+}
+```
+
+**ZipArchive facade** (`ZIPDeflate`). `ZipArchive.read`, `write`, `normalize`, `Entry`,
+`Limits` and `Error` keep the public API of Swift-DocStudio's `ProjectArchive` module,
+so `ProjectArchive` and `DocumentImport` can move to Swift-DocumentKit on top of it.
+
+## What the reader checks
+
+Opening a `ZIPReader` reads the end record, every central directory record and every
+local header before any content, and refuses the archive with a `ZIPError` whose
+`kind` tells damage from an unsupported feature or a limit:
+
+| Check | Kind |
+|---|---|
+| End record found exactly at the end, directory bounds, record count and size agree | `corrupt` |
+| ZIP64 (locator, sentinels, extra field), encryption (flags, AES, strong encryption), multi-part and spanned archives, methods other than Store and Deflate, unknown flags | `unsupported` |
+| Local header agrees with the directory: name, method, descriptor flag, CRC-32 and sizes; data descriptors with or without signature | `corrupt` |
+| Entries that overlap or share bytes, the technique of non-recursive zip bombs | `corrupt` |
+| Absolute paths, drive letters, `..`, control characters; with `.portable` also `\`, `:`, empty and `.` components | `unsafePath` |
+| Same path twice, a file where a folder is, and by default paths that differ only in case or Unicode normalization | `collision` |
+| Entry count, bytes per entry, bytes in total, unpacked-to-packed ratio, path length and depth, all before unpacking | `limitExceeded` |
+| While unpacking: never more bytes than declared, Deflate ends exactly at the stored size, CRC-32 | `corrupt`, `checksumMismatch` |
+
+Unpacking streams through a `ZIPEntrySink` in pieces of at most 64 KiB and calls its
+`abort()` on any failure or cancellation (`CancellationError`), so a caller never
+publishes a half-written file. `ZIPFileSource` reads with `pread`, so archives far
+larger than memory are unpacked entry by entry. Placing files on disk, link and
+overwrite protection and atomic publication belong to Swift-DocumentKit.
+
+Names are UTF-8 when flagged, else the Info-ZIP Unicode path field when its CRC
+matches, else UTF-8 when valid (macOS and Info-ZIP omit the flag), else code page 437.
+Symbolic links are reported as `.symbolicLink`; the facade skips them.
+
+## Not in the first profile
+
+ZIP64 (archives or entries of 4 GiB and more, 65 535 entries and more), encryption,
+multi-part archives, compression methods other than Store and Deflate, reading
+archives that are still growing, and self-extracting archives with a prefix.
+
+## Changes against Swift-DocStudio's ZipArchive
+
+- Entries that collide, also by case or Unicode form, are refused as `unsafePath`.
+  Before, both were returned and the last one won on disk.
+- Names with control characters are refused; legacy names decode as code page 437
+  instead of Latin-1.
+- Overlapping entries, local headers that contradict the directory, wrong data
+  descriptors and Deflate data after the stream end are refused.
+- `normalize(_:)` is public, for `ProjectArchive`.
+
+## Checks
+
+```sh
+swift test                       # Linux and macOS
+Scripts/interop.sh               # Python zipfile and Info-ZIP in both directions
+swift format lint --strict --recursive Sources Tests Package.swift
+```
+
+See [Docs/Provenance.md](Docs/Provenance.md) for the sources this package was built from.
