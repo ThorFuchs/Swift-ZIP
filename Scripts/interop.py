@@ -86,7 +86,12 @@ def check(root):
             names = archive.namelist()
             assert names == list(expected), f"{name}: {names} != {list(expected)}"
             for entry, data in expected.items():
-                assert archive.read(entry) == base64.b64decode(data), f"{name}: {entry} differs"
+                if isinstance(data, dict):
+                    # Large entries: testzip above checked the CRC; compare the recorded values.
+                    info = archive.getinfo(entry)
+                    assert (info.file_size, info.CRC) == (data["size"], data["crc"]), f"{name}: {entry} differs"
+                else:
+                    assert archive.read(entry) == base64.b64decode(data), f"{name}: {entry} differs"
         if shutil.which("unzip"):
             subprocess.run(["unzip", "-tq", path], check=True, stdout=subprocess.DEVNULL)
         print("ok", name, os.path.getsize(path), "bytes")

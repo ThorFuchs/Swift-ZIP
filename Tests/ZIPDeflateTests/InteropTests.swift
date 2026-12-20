@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import ZIPDeflate
 import ZIPFormat
+import ZIPTestSupport
 
 /// Runs only from Scripts/interop.sh, which sets ZIP_INTEROP_DIR and checks
 /// the results with Python's zipfile and Info-ZIP.
@@ -87,5 +88,86 @@ struct InteropTests {
         try save(
             "ziparchive-facade", try ZipArchive.write(facade),
             facade.map { ($0.isDirectory ? $0.path + "/" : $0.path, $0.data) })
+
+        let noise = PatternSource(count: 200_000, seed: 9)
+        try save(
+            "stream-files",
+            try streamed(folder, "stream-files") { writer in
+                try writer.add(.file("mimetype", Data("application/epub+zip".utf8)))
+                try writer.addFile("OEBPS/text.xhtml", from: ZIPDataSource(text), method: .deflate)
+                try writer.addFile("OEBPS/noise.bin", from: noise)
+            },
+            [
+                ("mimetype", Data("application/epub+zip".utf8)), ("OEBPS/text.xhtml", text),
+                ("OEBPS/noise.bin", noise.bytes),
+            ])
+
+        var many = ZIPWriter.Options.storeAndDeflate
+        many.zip64 = .whenNeeded
+        let names = (0..<70_000).map { "teile/\($0).txt" }
+        try save(
+            "stream-zip64-many",
+            try streamed(folder, "stream-zip64-many", options: many) { writer in
+                for name in names { try writer.add(.file(name, Data(name.utf8))) }
+            },
+            names.map { ($0, Data($0.utf8)) })
+    }
+
+    /// Writes past 4 GiB: a stored and a Deflate entry of 4.25 GiB each and a
+    /// small entry behind them, so sizes and offsets need ZIP64.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["ZIP_INTEROP_LARGE"] != nil))
+    func writesLargeArchivesForOtherTools() throws {
+        let folder = try #require(interopRoot).appendingPathComponent("swift")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let size: UInt64 = 0x1_1000_0000
+        let noise = PatternSource(count: size, seed: 11)
+        var options = ZIPWriter.Options.storeAndDeflate
+        options.zip64 = .whenNeeded
+        options.maximumBytes = .max
+        _ = try streamed(folder, "stream-zip64-large", options: options) { writer in
+            try writer.addFile("noise.bin", from: noise)
+            try writer.addFile("zeros.bin", from: ZeroSource(count: size), method: .deflate)
+            try writer.add(.file("last.txt", Data("after 8 GiB".utf8)))
+        }
+        var crc = CRC32()
+        var offset: UInt64 = 0
+        while offset < size {
+            let piece = try noise.read(at: offset, length: 1 << 20)
+            crc.update(piece)
+            offset += UInt64(piece.count)
+        }
+        var zeros = CRC32()
+        let block = Data(count: 1 << 20)
+        for _ in 0..<(size >> 20) { zeros.update(block) }
+        let json = """
+            {"noise.bin": {"size": \(size), "crc": \(crc.value)}, \
+            "zeros.bin": {"size": \(size), "crc": \(zeros.value)}, \
+            "last.txt": "\(Data("after 8 GiB".utf8).base64EncodedString())"}
+            """
+        try Data(json.utf8).write(to: folder.appendingPathComponent("stream-zip64-large.json"))
+    }
+}
+
+/// Writes an archive with ``ZIPStreamWriter`` straight to a file and returns
+/// its bytes for small archives, or nothing for large ones.
+private func streamed(
+    _ folder: URL, _ name: String, options: ZIPWriter.Options = .storeAndDeflate,
+    _ body: (ZIPStreamWriter) throws -> Void
+) throws -> Data {
+    let url = folder.appendingPathComponent(name + ".zip")
+    FileManager.default.createFile(atPath: url.path, contents: nil)
+    let handle = try FileHandle(forWritingTo: url)
+    defer { try? handle.close() }
+    let writer = ZIPStreamWriter(to: ZIPFileOutput(handle), options: options)
+    try body(writer)
+    let size = try writer.finish()
+    return size < 1 << 30 ? try Data(contentsOf: url) : Data()
+}
+
+/// Zeros of any length.
+private struct ZeroSource: ZIPByteSource {
+    let count: UInt64
+    func read(at offset: UInt64, length: Int) throws -> Data {
+        Data(count: Int(min(UInt64(length), count - min(offset, count))))
     }
 }

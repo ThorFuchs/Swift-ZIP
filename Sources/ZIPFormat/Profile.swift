@@ -73,6 +73,16 @@ public protocol ZIPDecompressor: AnyObject {
 public protocol ZIPCompressor: Sendable {
     /// The raw Deflate stream for `data`.
     func deflate(_ data: Data) throws -> Data
+
+    /// A stream that compresses one entry in pieces, for
+    /// ``ZIPStreamWriter/addFile(_:from:method:modified:)``; `nil` when the
+    /// compressor works only on whole entries.
+    func makeStream() throws -> (any ZIPCompressionStream)?
+}
+
+extension ZIPCompressor {
+    /// Whole entries only.
+    public func makeStream() throws -> (any ZIPCompressionStream)? { nil }
 }
 
 /// What a reader accepts: paths, collisions, limits and compression methods.

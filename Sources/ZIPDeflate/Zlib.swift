@@ -115,6 +115,78 @@ public struct ZlibDeflater: ZIPCompressor {
     }
 }
 
+extension ZlibDeflater {
+    /// A zlib stream for one entry at this level.
+    public func makeStream() throws -> (any ZIPCompressionStream)? {
+        try ZlibDeflateStream(level: level)
+    }
+}
+
+/// Raw Deflate compression of one entry in pieces through the system zlib.
+public final class ZlibDeflateStream: ZIPCompressionStream {
+    // zlib keeps internal pointers to its stream, so it needs a stable address.
+    private let stream: UnsafeMutablePointer<z_stream>
+    private var buffer = [UInt8](repeating: 0, count: 65_536)
+    private var ended = false
+
+    /// Starts a raw Deflate stream at `level`.
+    public init(level: Int32 = Z_DEFAULT_COMPRESSION) throws {
+        stream = .allocate(capacity: 1)
+        stream.initialize(to: z_stream())
+        let status = deflateInit2_(
+            stream, level, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY, ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size))
+        guard status == Z_OK else {
+            stream.deinitialize(count: 1)
+            stream.deallocate()
+            throw ZIPError(.unsupported, "zlib is unavailable (\(status))")
+        }
+    }
+
+    deinit {
+        deflateEnd(stream)
+        stream.deinitialize(count: 1)
+        stream.deallocate()
+    }
+
+    public func compress(_ input: Data, finish: Bool, output: (Data) throws -> Void) throws {
+        guard !ended else { throw ZIPError(.invalidEntry, "Deflate stream already finished") }
+        guard input.count < Int(uInt.max) else { throw ZIPError(.limitExceeded, "piece too large to compress") }
+        try input.withUnsafeBytes { bytes in
+            stream.pointee.next_in = bytes.baseAddress.map {
+                UnsafeMutablePointer(mutating: $0.assumingMemoryBound(to: Bytef.self))
+            }
+            stream.pointee.avail_in = uInt(bytes.count)
+            defer { stream.pointee.next_in = nil }
+            while true {
+                let (produced, status) = step(flush: finish ? Z_FINISH : Z_NO_FLUSH)
+                if produced > 0 { try output(Data(buffer[..<produced])) }
+                switch status {
+                case Z_STREAM_END:
+                    ended = true
+                    return
+                case Z_OK, Z_BUF_ERROR:
+                    // Done with this piece once zlib took all input and had room to spare.
+                    if !finish && stream.pointee.avail_in == 0 && produced < buffer.count { return }
+                    if status == Z_BUF_ERROR && produced == 0 && !finish { return }
+                default:
+                    throw ZIPError(.corrupt, "zlib could not compress the entry (\(status))")
+                }
+            }
+        }
+    }
+
+    private func step(flush: Int32) -> (Int, Int32) {
+        defer { stream.pointee.next_out = nil }
+        return buffer.withUnsafeMutableBytes { out in
+            stream.pointee.next_out = out.baseAddress!.assumingMemoryBound(to: Bytef.self)
+            stream.pointee.avail_out = uInt(out.count)
+            let status = CZlib.deflate(stream, flush)
+            return (out.count - Int(stream.pointee.avail_out), status)
+        }
+    }
+}
+
 extension ZIPReadProfile {
     /// Store and Deflate through zlib, strict names, document limits.
     public static var storeAndDeflate: ZIPReadProfile {
