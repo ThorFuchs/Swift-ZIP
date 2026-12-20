@@ -28,6 +28,9 @@ public struct RawEntry: Sendable {
     public var localCRC: UInt32?
     public var localSize: UInt32?
     public var descriptor: Descriptor?
+    /// Writes sizes and offset as ZIP64: sentinels plus ZIP64 extra fields,
+    /// and 8-byte sizes in the data descriptor.
+    public var zip64 = false
 
     public enum Descriptor: Sendable {
         case signed
@@ -65,23 +68,40 @@ public struct RawEntry: Sendable {
         out.le16(0x0021)
         let deferred = descriptor != nil
         out.le32(localCRC ?? (deferred ? 0 : effectiveCRC))
-        out.le32(deferred ? 0 : effectiveCompressed)
-        out.le32(localSize ?? (deferred ? 0 : effectiveSize))
+        var extra = localExtra
+        if zip64 {
+            var sizes = Data()
+            sizes.le64(deferred ? 0 : UInt64(localSize ?? effectiveSize))
+            sizes.le64(deferred ? 0 : UInt64(effectiveCompressed))
+            extra = extraField(1, sizes) + extra
+            out.le32(0xFFFF_FFFF)
+            out.le32(0xFFFF_FFFF)
+        } else {
+            out.le32(deferred ? 0 : effectiveCompressed)
+            out.le32(localSize ?? (deferred ? 0 : effectiveSize))
+        }
         out.le16(UInt16(name.count))
-        out.le16(UInt16(localExtra.count))
+        out.le16(UInt16(extra.count))
         out.append(contentsOf: name)
-        out.append(localExtra)
+        out.append(extra)
         out.append(payload)
+        func sizes() {
+            if zip64 {
+                out.le64(UInt64(effectiveCompressed))
+                out.le64(UInt64(effectiveSize))
+            } else {
+                out.le32(effectiveCompressed)
+                out.le32(effectiveSize)
+            }
+        }
         switch descriptor {
         case .signed?, .wrong?:
             out.le32(0x0807_4b50)
             out.le32(descriptor == .wrong ? effectiveCRC &+ 1 : effectiveCRC)
-            out.le32(effectiveCompressed)
-            out.le32(effectiveSize)
+            sizes()
         case .unsigned?:
             out.le32(effectiveCRC)
-            out.le32(effectiveCompressed)
-            out.le32(effectiveSize)
+            sizes()
         case nil: break
         }
         return out
@@ -97,17 +117,28 @@ public struct RawEntry: Sendable {
         out.le16(0)
         out.le16(0x0021)
         out.le32(effectiveCRC)
-        out.le32(effectiveCompressed)
-        out.le32(effectiveSize)
+        var extra = centralExtra
+        if zip64 {
+            var values = Data()
+            values.le64(UInt64(effectiveSize))
+            values.le64(UInt64(effectiveCompressed))
+            values.le64(UInt64(offset))
+            extra = extraField(1, values) + extra
+            out.le32(0xFFFF_FFFF)
+            out.le32(0xFFFF_FFFF)
+        } else {
+            out.le32(effectiveCompressed)
+            out.le32(effectiveSize)
+        }
         out.le16(UInt16(name.count))
-        out.le16(UInt16(centralExtra.count))
+        out.le16(UInt16(extra.count))
         out.le16(0)
         out.le16(diskStart)
         out.le16(0)
         out.le32(external)
-        out.le32(offset)
+        out.le32(zip64 ? 0xFFFF_FFFF : offset)
         out.append(contentsOf: name)
-        out.append(centralExtra)
+        out.append(extra)
         return out
     }
 }
@@ -122,6 +153,12 @@ public struct RawArchive {
     public var directorySize: UInt32?
     public var directoryOffset: UInt32?
     public var zip64Locator = false
+    /// Writes a ZIP64 end record and locator, with sentinels in the end record.
+    public var zip64End = false
+    /// Added to the ZIP64 end record's own size field.
+    public var zip64RecordSizeDelta: Int64 = 0
+    /// The entry count in the ZIP64 end record, if not the real one.
+    public var zip64EntryCount: UInt64?
     /// Local header offsets to use instead of the real ones, by entry index.
     public var localOffsets: [Int: UInt32] = [:]
     /// Bytes between the last entry and the central directory.
@@ -143,6 +180,25 @@ public struct RawArchive {
             central.append(entry.centralRecord(offset: localOffsets[index] ?? offsets[index]))
         }
         out.append(central)
+        var sentinels = false
+        if zip64End {
+            let recordOffset = UInt64(out.count)
+            out.le32(0x0606_4b50)
+            out.le64(UInt64(Int64(44) + zip64RecordSizeDelta))
+            out.le16(45)
+            out.le16(45)
+            out.le32(0)
+            out.le32(0)
+            out.le64(zip64EntryCount ?? UInt64(entries.count))
+            out.le64(zip64EntryCount ?? UInt64(entries.count))
+            out.le64(UInt64(central.count))
+            out.le64(UInt64(start))
+            out.le32(0x0706_4b50)
+            out.le32(0)
+            out.le64(recordOffset)
+            out.le32(1)
+            sentinels = true
+        }
         if zip64Locator {
             out.le32(0x0706_4b50)
             out.append(Data(count: 16))
@@ -150,10 +206,10 @@ public struct RawArchive {
         out.le32(0x0605_4b50)
         out.le16(disk)
         out.le16(0)
-        out.le16(entriesOnDisk ?? entryCount ?? UInt16(entries.count))
-        out.le16(entryCount ?? UInt16(entries.count))
-        out.le32(directorySize ?? UInt32(central.count))
-        out.le32(directoryOffset ?? start)
+        out.le16(entriesOnDisk ?? entryCount ?? (sentinels ? 0xFFFF : UInt16(entries.count)))
+        out.le16(entryCount ?? (sentinels ? 0xFFFF : UInt16(entries.count)))
+        out.le32(directorySize ?? (sentinels ? 0xFFFF_FFFF : UInt32(central.count)))
+        out.le32(directoryOffset ?? (sentinels ? 0xFFFF_FFFF : start))
         out.le16(UInt16(comment.count))
         out.append(comment)
         return out
@@ -188,6 +244,11 @@ public struct RecordingSink: ZIPEntrySink, Sendable {
 
 extension Data {
     public mutating func le16(_ value: UInt16) { append(contentsOf: [UInt8(value & 0xFF), UInt8(value >> 8)]) }
+    public mutating func le64(_ value: UInt64) {
+        le32(UInt32(truncatingIfNeeded: value))
+        le32(UInt32(truncatingIfNeeded: value >> 32))
+    }
+
     public mutating func le32(_ value: UInt32) {
         append(contentsOf: [
             UInt8(value & 0xFF), UInt8(value >> 8 & 0xFF), UInt8(value >> 16 & 0xFF), UInt8(value >> 24),

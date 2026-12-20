@@ -7,6 +7,12 @@ import ZIPFormat
 /// the results with Python's zipfile and Info-ZIP.
 private let interopRoot = ProcessInfo.processInfo.environment["ZIP_INTEROP_DIR"].map { URL(fileURLWithPath: $0) }
 
+/// Checks every entry without keeping its bytes.
+private struct ZIPCountingSink: ZIPEntrySink {
+    var count = 0
+    mutating func write(_ bytes: UnsafeRawBufferPointer) throws { count += bytes.count }
+}
+
 @Suite("Interoperability", .enabled(if: interopRoot != nil))
 struct InteropTests {
     @Test func readsArchivesOfOtherTools() throws {
@@ -19,7 +25,23 @@ struct InteropTests {
                 try JSONSerialization.jsonObject(
                     with: Data(contentsOf: url.deletingPathExtension().appendingPathExtension("json")))
                 as! [String: Any]
-            let reader = try ZIPReader(ZIPFileSource(url: url), profile: .storeAndDeflate)
+            // Only ZIP64 archives get the ZIP64 profile, so the others prove they don't need it.
+            let profile =
+                name.contains("zip64")
+                ? ZIPReadProfile(limits: .zip64Archives, inflater: { try ZlibInflater() }, zip64: true)
+                : .storeAndDeflate
+            let reader = try ZIPReader(ZIPFileSource(url: url), profile: profile)
+            if let count = manifest["__count__"] as? Int {
+                #expect(reader.entries.count == count, "\(name)")
+                for entry in reader.entries {
+                    var sink = ZIPCountingSink()
+                    try reader.extract(entry, to: &sink)
+                    if let base64 = manifest[entry.path] as? String {
+                        #expect(try reader.data(for: entry) == Data(base64Encoded: base64), "\(name): \(entry.path)")
+                    }
+                }
+                continue
+            }
             var seen: [String: Data?] = [:]
             for entry in reader.entries {
                 seen[entry.kind == .directory ? entry.path + "/" : entry.path] =

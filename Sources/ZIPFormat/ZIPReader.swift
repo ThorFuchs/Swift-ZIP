@@ -118,7 +118,7 @@ public struct ZIPReader: Sendable {
         self.source = source
         self.profile = profile
         let reader = BoundedReader(source: source, size: source.count)
-        let end = try EndRecord.locate(reader, limits: profile.limits)
+        let end = try EndRecord.locate(reader, profile: profile)
         comment = end.comment
         var records = try CentralRecord.parseAll(end, reader: reader, profile: profile)
         try records.checkLocalHeaders(reader: reader, directoryOffset: end.directoryOffset, profile: profile)
@@ -227,10 +227,12 @@ private struct EndRecord {
     let offset: UInt64
     let entryCount: Int
     let directoryOffset: UInt64
-    let directorySize: UInt64
+    /// Where the central directory ends: the ZIP64 end record or the end record.
+    let directoryEnd: UInt64
     let comment: Data
 
-    static func locate(_ reader: BoundedReader, limits: ZIPLimits) throws -> EndRecord {
+    static func locate(_ reader: BoundedReader, profile: ZIPReadProfile) throws -> EndRecord {
+        let limits = profile.limits
         guard reader.size >= 22 else { throw ZIPError.corrupt("too short to be a ZIP archive") }
         var head = FieldReader(try reader.read(0, 4, "signature"), at: 0)
         let first = try head.u32()
@@ -264,15 +266,23 @@ private struct EndRecord {
         let directoryOffset = try fields.u32()
         let commentLength = Int(try fields.u16())
         let comment = try fields.take(commentLength)
+
+        var hasLocator = false
         if offset >= 20 {
             var locator = FieldReader(try reader.read(offset - 20, 4, "ZIP64 locator"), at: offset - 20)
-            if try locator.u32() == Signature.zip64Locator {
-                throw ZIPError.unsupported("ZIP64 archive", at: offset - 20)
-            }
+            hasLocator = try locator.u32() == Signature.zip64Locator
         }
-        if entries == 0xFFFF || entriesOnDisk == 0xFFFF || size == 0xFFFF_FFFF || directoryOffset == 0xFFFF_FFFF {
-            throw ZIPError.unsupported("ZIP64 archive", at: offset)
+        let sentinel =
+            entries == 0xFFFF || entriesOnDisk == 0xFFFF || size == 0xFFFF_FFFF || directoryOffset == 0xFFFF_FFFF
+        if (hasLocator || sentinel) && !profile.zip64 {
+            throw ZIPError.unsupported("ZIP64 archive", at: hasLocator ? offset - 20 : offset)
         }
+        if hasLocator {
+            return try zip64(
+                reader, locatorOffset: offset - 20, endOffset: offset, comment: comment, limits: limits,
+                legacy: (disk, directoryDisk, entriesOnDisk, entries, size, directoryOffset))
+        }
+        if sentinel { throw ZIPError.corrupt("ZIP64 values without a ZIP64 end record", at: offset) }
         guard disk == 0, directoryDisk == 0, entriesOnDisk == entries else {
             throw ZIPError.unsupported("multi-part archive", at: offset)
         }
@@ -288,12 +298,68 @@ private struct EndRecord {
         }
         return EndRecord(
             offset: offset, entryCount: Int(entries), directoryOffset: UInt64(directoryOffset),
-            directorySize: UInt64(size), comment: comment)
+            directoryEnd: offset, comment: comment)
+    }
+
+    /// The ZIP64 locator and end record, which must sit directly before the
+    /// end record and agree with every field it doesn't mark as ZIP64.
+    private static func zip64(
+        _ reader: BoundedReader, locatorOffset: UInt64, endOffset: UInt64, comment: Data, limits: ZIPLimits,
+        legacy: (
+            disk: UInt16, directoryDisk: UInt16, entriesOnDisk: UInt16, entries: UInt16, size: UInt32,
+            offset: UInt32
+        )
+    ) throws -> EndRecord {
+        var locator = FieldReader(try reader.read(locatorOffset, 20, "ZIP64 locator"), at: locatorOffset)
+        try locator.skip(4)
+        let recordDisk = try locator.u32()
+        let recordOffset = try locator.u64()
+        let disks = try locator.u32()
+        guard recordDisk == 0, disks <= 1 else { throw ZIPError.unsupported("multi-part archive", at: locatorOffset) }
+        guard recordOffset <= locatorOffset, locatorOffset - recordOffset >= 56 else {
+            throw ZIPError.corrupt("ZIP64 end record out of range", at: recordOffset)
+        }
+        var record = FieldReader(try reader.read(recordOffset, 56, "ZIP64 end record"), at: recordOffset)
+        guard try record.u32() == Signature.zip64End else {
+            throw ZIPError.corrupt("bad ZIP64 end record signature", at: recordOffset)
+        }
+        let recordSize = try record.u64()
+        try record.skip(4)
+        let disk = try record.u32()
+        let directoryDisk = try record.u32()
+        let entriesOnDisk = try record.u64()
+        let entries = try record.u64()
+        let size = try record.u64()
+        let directoryOffset = try record.u64()
+        // Extensible data may follow, but the record must end at the locator.
+        guard recordSize >= 44, try checkedSum(recordOffset, checkedSum(12, recordSize)) == locatorOffset else {
+            throw ZIPError.corrupt("ZIP64 end record size does not reach the locator", at: recordOffset)
+        }
+        guard disk == 0, directoryDisk == 0, entriesOnDisk == entries,
+            legacy.disk == 0 || legacy.disk == 0xFFFF, legacy.directoryDisk == 0 || legacy.directoryDisk == 0xFFFF
+        else { throw ZIPError.unsupported("multi-part archive", at: recordOffset) }
+        let agrees =
+            (legacy.entries == 0xFFFF || UInt64(legacy.entries) == entries)
+            && (legacy.entriesOnDisk == 0xFFFF || UInt64(legacy.entriesOnDisk) == entries)
+            && (legacy.size == 0xFFFF_FFFF || UInt64(legacy.size) == size)
+            && (legacy.offset == 0xFFFF_FFFF || UInt64(legacy.offset) == directoryOffset)
+        guard agrees else { throw ZIPError.corrupt("ZIP64 end record contradicts the end record", at: recordOffset) }
+        guard entries <= UInt64(limits.maximumEntries) else {
+            throw ZIPError.limit("\(entries) entries, at most \(limits.maximumEntries) allowed")
+        }
+        guard try checkedSum(directoryOffset, size) == recordOffset else {
+            throw ZIPError.corrupt("central directory does not end at the ZIP64 end record", at: directoryOffset)
+        }
+        return EndRecord(
+            offset: endOffset, entryCount: Int(entries), directoryOffset: directoryOffset, directoryEnd: recordOffset,
+            comment: comment)
     }
 }
 
 private struct ExtraFields {
     var unicodePath: String?
+    /// The ZIP64 extended information field.
+    var zip64: Data?
 
     init(_ extra: Data, rawName: Data, at offset: UInt64, name: String?) throws {
         var fields = FieldReader(extra, at: offset)
@@ -306,7 +372,9 @@ private struct ExtraFields {
             }
             let payload = try fields.take(length)
             switch id {
-            case 0x0001: throw ZIPError.unsupported("ZIP64 entry", path: name, at: offset)
+            case 0x0001:
+                guard zip64 == nil else { throw ZIPError.corrupt("two ZIP64 extra fields", path: name, at: offset) }
+                zip64 = payload
             case 0x0017, 0x9901: throw ZIPError.unsupported("encrypted entry", path: name, at: offset)
             case 0x7075 where payload.count >= 5:
                 // Info-ZIP Unicode path: only authoritative while its CRC matches the stored name.
@@ -347,7 +415,7 @@ private struct CentralRecord {
         var paths = PathIndex(rule: profile.collisions)
         var total: UInt64 = 0
         var cursor = end.directoryOffset
-        let directoryEnd = end.offset
+        let directoryEnd = end.directoryEnd
         for index in 0..<end.entryCount {
             try Task.checkCancellation()
             guard directoryEnd - cursor >= 46 else {
@@ -385,13 +453,33 @@ private struct CentralRecord {
             if flags & encryptionFlags != 0 {
                 throw ZIPError.unsupported("encrypted entry", path: lossyName, at: cursor)
             }
-            if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF
+            let fields = try ExtraFields(extra, rawName: rawName, at: cursor + 46 + UInt64(nameLength), name: lossyName)
+            let wide =
+                compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF
                 || diskStart == 0xFFFF
-            {
+            if (wide || fields.zip64 != nil) && !profile.zip64 {
                 throw ZIPError.unsupported("ZIP64 entry", path: lossyName, at: cursor)
             }
-            guard diskStart == 0 else { throw ZIPError.unsupported("multi-part archive", path: lossyName, at: cursor) }
-            let fields = try ExtraFields(extra, rawName: rawName, at: cursor + 46 + UInt64(nameLength), name: lossyName)
+            // The ZIP64 field holds, in this order, only the values marked as ZIP64.
+            var replacement = FieldReader(fields.zip64 ?? Data(), at: cursor)
+            func value(_ short: UInt32) throws -> UInt64 {
+                guard short == 0xFFFF_FFFF else { return UInt64(short) }
+                guard replacement.remaining >= 8 else {
+                    throw ZIPError.corrupt("ZIP64 field lacks a value", path: lossyName, at: cursor)
+                }
+                return try replacement.u64()
+            }
+            let uncompressedSize = try value(uncompressed)
+            let compressedSize = try value(compressed)
+            let localHeaderOffset = try value(localOffset)
+            var startDisk = UInt32(diskStart)
+            if diskStart == 0xFFFF {
+                guard replacement.remaining >= 4 else {
+                    throw ZIPError.corrupt("ZIP64 field lacks a value", path: lossyName, at: cursor)
+                }
+                startDisk = try replacement.u32()
+            }
+            guard startDisk == 0 else { throw ZIPError.unsupported("multi-part archive", path: lossyName, at: cursor) }
             let method: ZIPCompressionMethod
             switch methodCode {
             case 0: method = .stored
@@ -421,16 +509,16 @@ private struct CentralRecord {
             let isDirectory = name.hasSuffix("/") || (profile.paths == .normalizing && name.hasSuffix("\\"))
             let host = madeBy >> 8
             let isLink = !isDirectory && (host == 3 || host == 19) && (external >> 16) & 0o170000 == 0o120000
-            if isDirectory, uncompressed != 0 {
+            if isDirectory, uncompressedSize != 0 {
                 throw ZIPError.corrupt("folder entry has contents", path: name, at: cursor)
             }
-            if method == .stored, compressed != uncompressed {
+            if method == .stored, compressedSize != uncompressedSize {
                 throw ZIPError.corrupt("stored entry sizes differ", path: name, at: cursor)
             }
             if components.isEmpty, !isDirectory {
                 throw ZIPError(.unsafePath, "unsafe entry name", path: name)
             }
-            let size = UInt64(uncompressed)
+            let size = uncompressedSize
             guard size <= limits.maximumEntryBytes else {
                 throw ZIPError.limit("entry unpacks to \(size) bytes, at most \(limits.maximumEntryBytes)", path: name)
             }
@@ -438,7 +526,7 @@ private struct CentralRecord {
             guard total <= limits.maximumTotalBytes else {
                 throw ZIPError.limit("more than \(limits.maximumTotalBytes) bytes unpacked")
             }
-            let (bound, overflow) = UInt64(compressed).multipliedReportingOverflow(by: limits.maximumRatio)
+            let (bound, overflow) = compressedSize.multipliedReportingOverflow(by: limits.maximumRatio)
             if size > limits.ratioThreshold, !overflow, size > bound {
                 throw ZIPError.limit("entry unpacks to over \(limits.maximumRatio) times its size", path: name)
             }
@@ -448,12 +536,12 @@ private struct CentralRecord {
 
             var record = CentralRecord(
                 name: name, components: components, flags: flags, method: method, crc: crc,
-                compressedSize: UInt64(compressed), size: size, localOffset: UInt64(localOffset), recordOffset: cursor)
+                compressedSize: compressedSize, size: size, localOffset: localHeaderOffset, recordOffset: cursor)
             if !components.isEmpty {
                 record.entry = ZIPEntry(
                     name: name, path: components.joined(separator: "/"),
                     kind: isDirectory ? .directory : isLink ? .symbolicLink : .file, method: method, crc32: crc,
-                    compressedSize: UInt64(compressed), size: size, modified: ZIPDOSDateTime(time: time, date: date),
+                    compressedSize: compressedSize, size: size, modified: ZIPDOSDateTime(time: time, date: date),
                     versionMadeBy: madeBy, externalAttributes: external, index: index, dataOffset: 0)
             }
             records.append(record)
@@ -504,6 +592,9 @@ extension [CentralRecord] {
             if flags & CentralRecord.encryptionFlags != 0 {
                 throw ZIPError.unsupported("encrypted entry", path: name, at: offset)
             }
+            if fields.zip64 != nil && !profile.zip64 {
+                throw ZIPError.unsupported("ZIP64 entry", path: name, at: offset)
+            }
             let localName = try EntryPath.decode(
                 rawName, utf8Flag: flags & 0x0800 != 0, unicodePath: fields.unicodePath, at: offset)
             guard method == record.method.rawValue, (flags ^ record.flags) & 0x0008 == 0,
@@ -512,21 +603,35 @@ extension [CentralRecord] {
                 throw ZIPError.corrupt("local header differs from the central directory", path: name, at: offset)
             }
             let usesDescriptor = flags & 0x0008 != 0
-            let matches = { (value: UInt32, expected: UInt64) in
-                UInt64(value) == expected || (usesDescriptor && value == 0)
+            // A local ZIP64 field carries both sizes, unpacked first, when either is marked.
+            var localSizes = (compressed: UInt64(compressed), size: UInt64(uncompressed))
+            if let zip64 = fields.zip64, compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF {
+                var replacement = FieldReader(zip64, at: offset)
+                guard replacement.remaining >= 16 else {
+                    throw ZIPError.corrupt("ZIP64 field lacks a size", path: name, at: offset)
+                }
+                localSizes.size = try replacement.u64()
+                localSizes.compressed = try replacement.u64()
+            } else if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF {
+                guard profile.zip64 else { throw ZIPError.unsupported("ZIP64 entry", path: name, at: offset) }
+                throw ZIPError.corrupt("ZIP64 sizes without a ZIP64 field", path: name, at: offset)
             }
-            guard matches(crc, UInt64(record.crc)), matches(compressed, record.compressedSize),
-                matches(uncompressed, record.size)
+            let matches = { (value: UInt64, expected: UInt64) in
+                value == expected || (usesDescriptor && value == 0)
+            }
+            guard matches(UInt64(crc), UInt64(record.crc)), matches(localSizes.compressed, record.compressedSize),
+                matches(localSizes.size, record.size)
             else {
                 throw ZIPError.corrupt("local header differs from the central directory", path: name, at: offset)
             }
-            let dataEnd = dataOffset + record.compressedSize
+            let dataEnd = try checkedSum(dataOffset, record.compressedSize, at: dataOffset)
             guard dataEnd <= directoryOffset else {
                 throw ZIPError.corrupt("entry data runs into the central directory", path: name, at: dataOffset)
             }
             var end = dataEnd
             if usesDescriptor {
-                end += try descriptorLength(record, at: dataEnd, limit: directoryOffset, reader: reader)
+                end += try descriptorLength(
+                    record, at: dataEnd, limit: directoryOffset, wideFirst: fields.zip64 != nil, reader: reader)
             }
             self[index].span = offset..<end
             if let entry = record.entry {
@@ -546,21 +651,26 @@ extension [CentralRecord] {
     }
 
     /// The data descriptor after an entry, with or without its signature,
-    /// must repeat the central directory's CRC-32 and sizes.
+    /// must repeat the central directory's CRC-32 and sizes. ZIP64 entries
+    /// write the sizes with 8 bytes each.
     private func descriptorLength(
-        _ record: CentralRecord, at offset: UInt64, limit: UInt64, reader: BoundedReader
+        _ record: CentralRecord, at offset: UInt64, limit: UInt64, wideFirst: Bool, reader: BoundedReader
     ) throws -> UInt64 {
-        let available = Int(Swift.min(16, limit - offset))
+        let available = Int(Swift.min(24, limit - offset))
         let bytes = try reader.read(offset, available, "data descriptor")
-        func matches(_ start: Int) -> Bool {
-            guard bytes.count - start >= 12 else { return false }
+        func matches(_ start: Int, wide: Bool) -> Bool {
+            guard bytes.count - start >= (wide ? 20 : 12) else { return false }
             var fields = FieldReader(bytes.subdata(in: (bytes.startIndex + start)..<bytes.endIndex), at: offset)
-            return (try? fields.u32()) == record.crc && (try? fields.u32()).map(UInt64.init) == record.compressedSize
-                && (try? fields.u32()).map(UInt64.init) == record.size
+            func size() -> UInt64? { wide ? try? fields.u64() : (try? fields.u32()).map(UInt64.init) }
+            return (try? fields.u32()) == record.crc && size() == record.compressedSize && size() == record.size
         }
         var head = FieldReader(bytes, at: offset)
-        if bytes.count >= 16, (try? head.u32()) == Signature.descriptor, matches(4) { return 16 }
-        if matches(0) { return 12 }
+        let signed = (try? head.u32()) == Signature.descriptor
+        for wide in wideFirst ? [true, false] : [false, true] {
+            let length: UInt64 = wide ? 20 : 12
+            if signed, matches(4, wide: wide) { return length + 4 }
+            if matches(0, wide: wide) { return length }
+        }
         throw ZIPError.corrupt("data descriptor does not match the central directory", path: record.name, at: offset)
     }
 }

@@ -47,6 +47,17 @@ for entry in reader.entries where entry.kind == .file {
 `Limits` and `Error` keep the public API of Swift-DocStudio's `ProjectArchive` module,
 so `ProjectArchive` and `DocumentImport` can move to Swift-DocumentKit on top of it.
 
+**ZIP64** (`ZIPFormat`). `ZIPReadProfile(zip64: true)` reads ZIP64 end records and
+locators, ZIP64 extra fields in central and local headers and 8-byte data
+descriptors, for archives and entries of 4 GiB and more and more than 65 535 entries.
+`ZIPLimits.zip64Archives` goes with it. Every ZIP64 value is checked against the
+classic fields it replaces. Writing ZIP64 is not supported.
+
+```swift
+let profile = ZIPReadProfile(limits: .zip64Archives, zip64: true).withDeflate()
+let reader = try ZIPReader(ZIPFileSource(url: exportURL), profile: profile)
+```
+
 ## What the reader checks
 
 Opening a `ZIPReader` reads the end record, every central directory record and every
@@ -56,7 +67,7 @@ local header before any content, and refuses the archive with a `ZIPError` whose
 | Check | Kind |
 |---|---|
 | End record found exactly at the end, directory bounds, record count and size agree | `corrupt` |
-| ZIP64 (locator, sentinels, extra field), encryption (flags, AES, strong encryption), multi-part and spanned archives, methods other than Store and Deflate, unknown flags | `unsupported` |
+| ZIP64 outside a ZIP64 profile (locator, sentinels, extra field), encryption (flags, AES, strong encryption), multi-part and spanned archives, methods other than Store and Deflate, unknown flags | `unsupported` |
 | Local header agrees with the directory: name, method, descriptor flag, CRC-32 and sizes; data descriptors with or without signature | `corrupt` |
 | Entries that overlap or share bytes, the technique of non-recursive zip bombs | `corrupt` |
 | Absolute paths, drive letters, `..`, control characters; with `.portable` also `\`, `:`, empty and `.` components | `unsafePath` |
@@ -74,11 +85,11 @@ Names are UTF-8 when flagged, else the Info-ZIP Unicode path field when its CRC
 matches, else UTF-8 when valid (macOS and Info-ZIP omit the flag), else code page 437.
 Symbolic links are reported as `.symbolicLink`; the facade skips them.
 
-## Not in the first profile
+## Not supported
 
-ZIP64 (archives or entries of 4 GiB and more, 65 535 entries and more), encryption,
-multi-part archives, compression methods other than Store and Deflate, reading
-archives that are still growing, and self-extracting archives with a prefix.
+Writing ZIP64, encryption, multi-part archives, compression methods other than Store
+and Deflate, reading archives that are still growing, and self-extracting archives
+with a prefix. The default profiles also refuse ZIP64.
 
 ## Changes against Swift-DocStudio's ZipArchive
 
@@ -94,7 +105,8 @@ archives that are still growing, and self-extracting archives with a prefix.
 
 ```sh
 swift test                       # Linux and macOS
-Scripts/interop.sh               # Python zipfile and Info-ZIP in both directions
+Scripts/interop.sh               # Python zipfile and Info-ZIP in both directions, ZIP64 included
+ZIP_INTEROP_LARGE=1 Scripts/interop.sh -c release   # adds a 4.5 GiB ZIP64 entry
 swift format lint --strict --recursive Sources Tests Package.swift
 ```
 

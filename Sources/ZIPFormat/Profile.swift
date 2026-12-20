@@ -47,6 +47,11 @@ public struct ZIPLimits: Sendable, Hashable {
     public static let largeArchives = ZIPLimits(
         maximumEntries: 65_535, maximumEntryBytes: UInt64(UInt32.max - 1), maximumTotalBytes: 64 << 30,
         maximumRatio: 1_000)
+
+    /// For ZIP64 archives unpacked entry by entry: a million entries, 1 TiB
+    /// per entry, 4 TiB in all, a ratio of 1 000.
+    public static let zip64Archives = ZIPLimits(
+        maximumEntries: 1_000_000, maximumEntryBytes: 1 << 40, maximumTotalBytes: 4 << 40, maximumRatio: 1_000)
 }
 
 /// Turns compressed entry data back into its bytes, one stream per entry.
@@ -72,8 +77,9 @@ public protocol ZIPCompressor: Sendable {
 
 /// What a reader accepts: paths, collisions, limits and compression methods.
 ///
-/// The first profile of this package deliberately refuses ZIP64, encryption,
-/// multi-part archives and every compression method but Store and Deflate.
+/// The default profiles refuse ZIP64; ``zip64`` enables reading it. Every
+/// profile refuses encryption, multi-part archives and every compression
+/// method but Store and Deflate.
 public struct ZIPReadProfile: Sendable {
     /// Which entry names are acceptable.
     public var paths: ZIPPathRule
@@ -83,16 +89,21 @@ public struct ZIPReadProfile: Sendable {
     public var limits: ZIPLimits
     /// Makes a decompressor for each Deflate entry; `nil` refuses Deflate.
     public var inflater: (@Sendable () throws -> any ZIPDecompressor)?
+    /// Whether ZIP64 records, extra fields and data descriptors are read:
+    /// archives and entries of 4 GiB and more, 65 535 entries and more.
+    public var zip64: Bool
 
     /// Creates a profile.
     public init(
         paths: ZIPPathRule = .portable, collisions: ZIPCollisionRule = .foldingCaseAndUnicode,
-        limits: ZIPLimits = .documents, inflater: (@Sendable () throws -> any ZIPDecompressor)? = nil
+        limits: ZIPLimits = .documents, inflater: (@Sendable () throws -> any ZIPDecompressor)? = nil,
+        zip64: Bool = false
     ) {
         self.paths = paths
         self.collisions = collisions
         self.limits = limits
         self.inflater = inflater
+        self.zip64 = zip64
     }
 
     /// Stored entries only, strict names: checks archives that a

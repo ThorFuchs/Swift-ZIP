@@ -104,7 +104,8 @@ public enum ZipArchive {
             }
         }
 
-        init(_ error: ZIPError) {
+        /// The facade's error for a ``ZIPError`` of a ``ZIPReader`` or ``ZIPWriter``.
+        public init(_ error: ZIPError) {
             let detail = error.path.map { "\(error.detail): \($0)" } ?? error.detail
             switch error.kind {
             case .corrupt, .io: self = .corrupt(detail)

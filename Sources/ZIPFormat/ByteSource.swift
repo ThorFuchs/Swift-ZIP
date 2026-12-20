@@ -138,6 +138,7 @@ struct FieldReader {
 
     mutating func u16() throws -> UInt16 { UInt16(truncatingIfNeeded: try integer(2)) }
     mutating func u32() throws -> UInt32 { UInt32(truncatingIfNeeded: try integer(4)) }
+    mutating func u64() throws -> UInt64 { try integer(8) }
 
     private mutating func integer(_ width: Int) throws -> UInt64 {
         guard width <= remaining else {
