@@ -113,8 +113,9 @@ delivers the entries that are complete so far and stops with `.needsMoreBytes(at
 once all entries are read, `.centralDirectory(at:)`. The same profile applies: paths,
 collisions, limits, methods, ZIP64, sizes and CRC-32; for Deflate entries with a data
 descriptor the ratio and size limits are checked while unpacking. A `Codable` checkpoint
-(offset, counts, paths) lets another process continue. An entry that is cut off is read
-again from its start on the next call. Stored entries with a data descriptor have no
+(offset, counts, paths) lets another process continue. An entry that is cut off stays
+open with its sink and continues on the next call, so a large entry is unpacked once;
+`abandon()` aborts it. Stored entries with a data descriptor have no
 recognizable end and are refused, including those of `ZIPStreamWriter.addFile` with
 `.stored`; use `.deflate` there for archives that are read while they grow. When the archive is complete, check it with
 `ZIPReader`, which also sees the central directory.

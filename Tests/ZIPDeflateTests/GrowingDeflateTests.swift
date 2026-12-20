@@ -8,8 +8,12 @@ import ZIPTestSupport
 private final class Collector: @unchecked Sendable {
     var finished: [String: Data] = [:]
     var aborted = 0
+    var made = 0
 
-    func sink(for entry: ZIPLocalEntry) -> any ZIPEntrySink { Sink(path: entry.path, collector: self) }
+    func sink(for entry: ZIPLocalEntry) -> any ZIPEntrySink {
+        made += 1
+        return Sink(path: entry.path, collector: self)
+    }
 
     struct Sink: ZIPEntrySink {
         let path: String
@@ -66,9 +70,27 @@ struct GrowingDeflateTests {
         #expect(collector.finished["export/chat.json"] == text)
         #expect(collector.finished["export/media.bin"] == noise.bytes)
         #expect(collector.finished["export/klein.txt"] == Data("klein".utf8))
-        // Entries whose size comes after their bytes are tried again until they are complete.
-        #expect(collector.aborted > 0)
+        // Entries whose size comes after their bytes stay open and continue: one sink each, none aborted.
+        #expect(collector.aborted == 0)
+        #expect(collector.made == 4)
         #expect(growing.checkpoint.unpackedBytes == UInt64(20 + text.count + Int(noise.count) + 5))
+    }
+
+    @Test func abandonsAnOpenEntry() throws {
+        let archive = try streamedArchive()
+        let growing = try ZIPGrowingReader(profile: .storeAndDeflate)
+        let collector = Collector()
+        let stop = try growing.read(ZIPDataSource(archive.prefix(5_000)), into: collector.sink)
+        #expect(stop == .needsMoreBytes(at: growing.checkpoint.offset))
+        // The text packs into a few kilobytes; the noise after it is still arriving.
+        #expect(collector.made == 3 && collector.aborted == 0)
+        #expect(collector.finished["export/chat.json"] == text)
+        growing.abandon()
+        #expect(collector.aborted == 1)
+        // The entry starts over with a new sink.
+        try growing.read(ZIPDataSource(archive), into: collector.sink)
+        #expect(collector.finished["export/media.bin"] == noise.bytes)
+        #expect(collector.made == 5)
     }
 
     @Test func readsEveryCutOfASmallArchive() throws {

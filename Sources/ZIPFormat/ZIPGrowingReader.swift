@@ -31,8 +31,8 @@ public struct ZIPLocalEntry: Sendable, Hashable {
 /// directory starts. The reader remembers where it stopped, how many
 /// entries and bytes it delivered and which paths it saw, so the next call
 /// with a longer source carries on there, and ``checkpoint`` lets a later
-/// process do the same. An entry that is cut off is read again in full by a
-/// later call; its sink gets ``ZIPEntrySink/abort()`` first.
+/// process do the same. An entry that is cut off stays open with its sink
+/// and continues on the next call.
 ///
 /// The reader applies the profile's paths, collisions, limits, methods and
 /// ZIP64 setting to every local header, and checks sizes and CRC-32 while it
@@ -89,6 +89,8 @@ public final class ZIPGrowingReader {
     private var index: PathIndex
     // The entry whose path is in the index but which isn't delivered yet.
     private var indexedOffset: UInt64?
+    // An entry whose bytes ended before its end.
+    private var open: Progress?
 
     /// A reader starting at `checkpoint`.
     ///
@@ -110,10 +112,17 @@ public final class ZIPGrowingReader {
 
     /// Reads every entry that is complete in `source` from ``checkpoint`` on.
     ///
-    /// `makeSink` is called for each entry once its header passed the checks;
-    /// return `nil` to check the entry without keeping its bytes. The sink
-    /// gets ``ZIPEntrySink/finish()`` once size and CRC-32 matched, or
-    /// ``ZIPEntrySink/abort()`` when the entry failed or was cut off.
+    /// `makeSink` is called once for each entry when its header passed the
+    /// checks; return `nil` to check the entry without keeping its bytes.
+    /// The sink gets ``ZIPEntrySink/finish()`` once size and CRC-32 matched,
+    /// or ``ZIPEntrySink/abort()`` when the entry failed.
+    ///
+    /// An entry whose bytes are only partly there yet stays open: the sink
+    /// keeps what it got, and the next call continues where the bytes ended,
+    /// so a large entry is unpacked once however often the source grows. The
+    /// next source must hold the same bytes as this one, followed by more.
+    /// Entries with their sizes in the local header wait until all their
+    /// bytes are there. ``abandon()`` aborts an open entry.
     ///
     /// - Returns: Where the read stopped.
     /// - Throws: ``ZIPError`` for damage, unsupported features or exceeded
@@ -129,32 +138,54 @@ public final class ZIPGrowingReader {
         while true {
             try Task.checkCancellation()
             let offset = checkpoint.offset
-            guard available >= offset, available - offset >= 4 else { return .needsMoreBytes(at: offset) }
-            var head = FieldReader(try reader.read(offset, 4, "signature"), at: offset)
-            switch try head.u32() {
-            case 0x0403_4b50: break
-            case 0x0201_4b50, 0x0605_4b50, 0x0606_4b50: return .centralDirectory(at: offset)
-            default: throw ZIPError.corrupt("expected a local header", at: offset)
+            let progress: Progress
+            if let open, open.header.offset == offset {
+                progress = open
+            } else {
+                abandon()
+                guard available >= offset, available - offset >= 4 else { return .needsMoreBytes(at: offset) }
+                var head = FieldReader(try reader.read(offset, 4, "signature"), at: offset)
+                switch try head.u32() {
+                case 0x0403_4b50: break
+                case 0x0201_4b50, 0x0605_4b50, 0x0606_4b50: return .centralDirectory(at: offset)
+                default: throw ZIPError.corrupt("expected a local header", at: offset)
+                }
+                guard let header = try LocalHeader(reader, at: offset, available: available, profile: profile) else {
+                    return .needsMoreBytes(at: offset)
+                }
+                if let end = header.knownEnd, end > available { return .needsMoreBytes(at: offset) }
+                try checkLimits(header)
+                let sink = try header.entry.flatMap(makeSink)
+                progress = try Progress(header, sink: sink, profile: profile)
             }
-            guard let header = try LocalHeader(reader, at: offset, available: available, profile: profile) else {
-                return .needsMoreBytes(at: offset)
-            }
-            if let end = header.knownEnd, end > available { return .needsMoreBytes(at: offset) }
-            try checkLimits(header)
-            var sink: (any ZIPEntrySink)?
-            if let entry = header.entry { sink = try makeSink(entry) }
             let next: UInt64?
             do {
-                next = try unpack(header, reader: reader, available: available, into: &sink)
-                if next != nil { try sink?.finish() } else { sink?.abort() }
+                next = try unpack(progress, reader: reader, available: available)
+                if next != nil {
+                    open = nil
+                    try progress.sink?.finish()
+                }
             } catch {
-                sink?.abort()
+                open = nil
+                progress.sink?.abort()
                 throw error
             }
-            guard let next else { return .needsMoreBytes(at: offset) }
-            commit(header, next: next)
+            guard let next else {
+                open = progress
+                return .needsMoreBytes(at: offset)
+            }
+            commit(progress.header, unpacked: progress.produced, next: next)
         }
     }
+
+    /// Aborts the entry that a read left open, if any; the next read starts
+    /// it again from its local header.
+    public func abandon() {
+        open?.sink?.abort()
+        open = nil
+    }
+
+    deinit { open?.sink?.abort() }
 
     private func checkLimits(_ header: LocalHeader) throws {
         let limits = profile.limits
@@ -179,40 +210,30 @@ public final class ZIPGrowingReader {
         }
     }
 
-    private func commit(_ header: LocalHeader, next: UInt64) {
+    private func commit(_ header: LocalHeader, unpacked: UInt64, next: UInt64) {
         checkpoint.offset = next
         indexedOffset = nil
         guard let components = header.components else { return }
         let path = components.joined(separator: "/")
         checkpoint.paths.append(header.isDirectory ? path + "/" : path)
         checkpoint.entries += 1
-        checkpoint.unpackedBytes += header.unpacked
+        checkpoint.unpackedBytes += unpacked
     }
 
-    /// Unpacks the entry's bytes into `sink` and checks its descriptor.
+    /// Unpacks the entry's bytes, as far as they are there, into its sink and
+    /// checks its descriptor.
     ///
     /// - Returns: The offset after the entry, or `nil` when the bytes end first.
-    private func unpack(
-        _ header: LocalHeader, reader: BoundedReader, available: UInt64, into sink: inout (any ZIPEntrySink)?
-    ) throws -> UInt64? {
+    private func unpack(_ progress: Progress, reader: BoundedReader, available: UInt64) throws -> UInt64? {
+        let header = progress.header
         let limits = profile.limits
         let name = header.name
-        var crc = CRC32()
-        var produced: UInt64 = 0
-        var position = header.dataOffset
-        // Input handed to the decompressor but not yet counted in `position`.
-        var inFlight: UInt64 = 0
-        let decompressor: (any ZIPDecompressor)?
-        if header.method == .deflate, let inflater = profile.inflater {
-            decompressor = try inflater()
-        } else {
-            decompressor = nil
-        }
         let maximum = header.size ?? limits.maximumEntryBytes
         let budget = limits.maximumTotalBytes - min(limits.maximumTotalBytes, checkpoint.unpackedBytes)
         func deliver(_ bytes: UnsafeRawBufferPointer) throws {
             try Task.checkCancellation()
-            produced += UInt64(bytes.count)
+            progress.produced += UInt64(bytes.count)
+            let produced = progress.produced
             guard produced <= maximum else {
                 throw header.size == nil
                     ? ZIPError.limit("entry unpacks to more than \(maximum) bytes", path: name)
@@ -221,52 +242,55 @@ public final class ZIPGrowingReader {
             guard produced <= budget else {
                 throw ZIPError.limit("more than \(limits.maximumTotalBytes) bytes unpacked")
             }
-            let consumed = position - header.dataOffset + inFlight
+            let consumed = progress.position - header.dataOffset + progress.inFlight
             let (bound, overflow) = consumed.multipliedReportingOverflow(by: limits.maximumRatio)
             if header.size == nil, produced > limits.ratioThreshold, !overflow, produced > bound {
                 throw ZIPError.limit("entry unpacks to over \(limits.maximumRatio) times its size", path: name)
             }
-            crc.update(bytes)
-            try sink?.write(bytes)
+            progress.crc.update(bytes)
+            try progress.sink?.write(bytes)
         }
 
-        if let decompressor {
+        if let decompressor = progress.decompressor {
             // Deflate ends by itself, also when a descriptor carries the sizes.
             let end = header.compressedSize.map { header.dataOffset + $0 } ?? available
-            var finished = false
-            while !finished {
-                guard position < end else {
-                    if header.compressedSize != nil, position == end {
+            while !progress.finished {
+                guard progress.position < end else {
+                    if header.compressedSize != nil {
                         let result = try decompressor.decompress(
                             UnsafeRawBufferPointer(start: nil, count: 0), output: deliver)
                         guard result.finished else { throw ZIPError.corrupt("Deflate stream is truncated", path: name) }
+                        progress.finished = true
                         break
                     }
                     return nil
                 }
-                let chunk = try reader.read(position, Int(min(65_536, end - position)), "entry data")
-                inFlight = UInt64(chunk.count)
+                let chunk = try reader.read(
+                    progress.position, Int(min(65_536, end - progress.position)), "entry data")
+                progress.inFlight = UInt64(chunk.count)
                 let result = try chunk.withUnsafeBytes { try decompressor.decompress($0, output: deliver) }
-                inFlight = 0
-                position += UInt64(result.consumed)
-                finished = result.finished
-                if !finished && result.consumed < chunk.count {
+                progress.inFlight = 0
+                progress.position += UInt64(result.consumed)
+                progress.finished = result.finished
+                if !result.finished && result.consumed < chunk.count {
                     throw ZIPError.corrupt("Deflate stream made no progress", path: name)
                 }
             }
-            if let compressed = header.compressedSize, position != header.dataOffset + compressed {
+            if let compressed = header.compressedSize, progress.position != header.dataOffset + compressed {
                 throw ZIPError.corrupt("data after the end of the Deflate stream", path: name)
             }
         } else {
             let end = header.dataOffset + (header.compressedSize ?? 0)
-            while position < end {
+            while progress.position < end {
                 try Task.checkCancellation()
-                let chunk = try reader.read(position, Int(min(65_536, end - position)), "entry data")
+                let chunk = try reader.read(
+                    progress.position, Int(min(65_536, end - progress.position)), "entry data")
                 try chunk.withUnsafeBytes(deliver)
-                position += UInt64(chunk.count)
+                progress.position += UInt64(chunk.count)
             }
         }
 
+        let position = progress.position
         let compressed = position - header.dataOffset
         var next = position
         var sizes = (crc: header.crc32 ?? 0, compressed: header.compressedSize ?? 0, size: header.size ?? 0)
@@ -279,12 +303,37 @@ public final class ZIPGrowingReader {
                 throw ZIPError.corrupt("data descriptor does not match the entry", path: name, at: position)
             }
         }
-        guard produced == sizes.size else {
+        guard progress.produced == sizes.size else {
             throw ZIPError.corrupt("entry unpacks to a different size than declared", path: name)
         }
-        guard crc.value == sizes.crc else { throw ZIPError(.checksumMismatch, "CRC-32 does not match", path: name) }
-        header.unpacked = produced
+        guard progress.crc.value == sizes.crc else {
+            throw ZIPError(.checksumMismatch, "CRC-32 does not match", path: name)
+        }
         return next
+    }
+}
+
+/// How far an entry is unpacked, kept between reads while its bytes arrive.
+private final class Progress {
+    let header: LocalHeader
+    var sink: (any ZIPEntrySink)?
+    let decompressor: (any ZIPDecompressor)?
+    var crc = CRC32()
+    var produced: UInt64 = 0
+    var position: UInt64
+    // Input handed to the decompressor but not yet counted in `position`.
+    var inFlight: UInt64 = 0
+    var finished = false
+
+    init(_ header: LocalHeader, sink: (any ZIPEntrySink)?, profile: ZIPReadProfile) throws {
+        self.header = header
+        self.sink = sink
+        position = header.dataOffset
+        if header.method == .deflate, let inflater = profile.inflater {
+            decompressor = try inflater()
+        } else {
+            decompressor = nil
+        }
     }
 }
 
@@ -302,7 +351,6 @@ private final class LocalHeader {
     let offset: UInt64
     let dataOffset: UInt64
     let entry: ZIPLocalEntry?
-    var unpacked: UInt64 = 0
 
     var knownEnd: UInt64? { compressedSize.map { dataOffset + $0 } }
 
