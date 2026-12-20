@@ -5,8 +5,11 @@ import Foundation
 /// Entries keep the given order, names are written in UTF-8 with the UTF-8
 /// flag, and no extra fields are added, so a format whose first entry must
 /// be a stored `mimetype` (EPUB, ODT) gets exactly that. Which entries a
-/// format needs, and in which order, is the caller's rule. ZIP64 is not
-/// written: an archive stays below 4 GiB and 65 535 entries.
+/// format needs, and in which order, is the caller's rule. By default ZIP64
+/// is not written: an archive stays below 4 GiB and 65 535 entries. With
+/// ``Options/zip64`` set to ``ZIP64/whenNeeded`` larger archives get ZIP64
+/// records. ``ZIPStreamWriter`` writes the same bytes without holding the
+/// archive in memory.
 ///
 /// With ``Options/deterministic`` equal entries always give equal bytes:
 /// stored entries, a fixed 1980 timestamp and no host attributes.
@@ -96,12 +99,16 @@ public enum ZIPWriter {
         public var maximumBytes: Int
         /// Compresses Deflate entries; `nil` refuses them. ZIPDeflate supplies zlib.
         public var compressor: (any ZIPCompressor)?
+        /// When ZIP64 records are written.
+        public var zip64: ZIP64
 
         /// Creates options.
         public init(
             names: NameRule = .portable, timestamp: ZIPDOSDateTime? = .epoch, timeZone: TimeZone = .current,
-            attributes: Attributes = .none, maximumBytes: Int = 64 << 20, compressor: (any ZIPCompressor)? = nil
+            attributes: Attributes = .none, maximumBytes: Int = 64 << 20, compressor: (any ZIPCompressor)? = nil,
+            zip64: ZIP64 = .never
         ) {
+            self.zip64 = zip64
             self.names = names
             self.timestamp = timestamp
             self.timeZone = timeZone
@@ -122,137 +129,46 @@ public enum ZIPWriter {
     ///   ``ZIPError/Kind/limitExceeded`` when the archive would be too large;
     ///   `CancellationError` when the task is cancelled.
     public static func write(_ entries: [Entry], options: Options = .deterministic) throws -> Data {
-        guard entries.count < 0xFFFF else { throw ZIPError.limit("more than 65 534 entries need ZIP64") }
-        try checkNames(entries, rule: options.names)
-
-        struct Prepared {
-            let name: Data
-            let method: UInt16
-            let payload: Data
-            let crc: UInt32
-            let size: Int
-            let time: ZIPDOSDateTime
-            let external: UInt32
+        guard entries.count < 0xFFFF || options.zip64 == .whenNeeded else {
+            throw ZIPError.limit("more than 65 534 entries need ZIP64")
         }
-        var prepared: [Prepared] = []
-        prepared.reserveCapacity(entries.count)
-        var total = 22
-        let now = Date()
-        for entry in entries {
-            try Task.checkCancellation()
-            let name = Data((entry.isDirectory ? entry.name + "/" : entry.name).utf8)
-            var method: UInt16 = 0
-            var payload = entry.isDirectory ? Data() : entry.data
-            if !entry.isDirectory, entry.method != .stored {
-                guard let compressor = options.compressor else {
-                    throw ZIPError(.invalidEntry, "Deflate needs a compressor", path: entry.name)
-                }
-                let compressed = try compressor.deflate(entry.data)
-                if entry.method == .deflate || compressed.count < entry.data.count {
-                    method = 8
-                    payload = compressed
-                }
-            }
-            guard payload.count < 0xFFFF_FFFF, entry.data.count < 0xFFFF_FFFF else {
-                throw ZIPError.limit("entries of 4 GiB need ZIP64", path: entry.name)
-            }
-            let (sum, overflow) = total.addingReportingOverflow(76 + 2 * name.count + payload.count)
-            guard !overflow, sum <= options.maximumBytes, sum < 0xFFFF_FFFF else {
-                throw ZIPError.limit("archive would exceed \(options.maximumBytes) bytes")
-            }
-            total = sum
-            let external: UInt32
-            switch options.attributes {
-            case .none: external = 0
-            case .unix: external = entry.isDirectory ? (0o040755 << 16 | 0x10) : 0o100644 << 16
-            }
-            prepared.append(
-                Prepared(
-                    name: name, method: method, payload: payload,
-                    crc: entry.isDirectory ? 0 : CRC32.checksum(entry.data),
-                    size: entry.isDirectory ? 0 : entry.data.count,
-                    time: options.timestamp ?? ZIPDOSDateTime(entry.modified ?? now, in: options.timeZone),
-                    external: external))
-        }
-
-        let madeBy: UInt16 = options.attributes == .unix ? 3 << 8 | 20 : 20
-        var output = Data()
-        var central = Data()
-        output.reserveCapacity(total)
-        for item in prepared {
-            try Task.checkCancellation()
-            let offset = UInt32(output.count)
-            output.appendLE(UInt32(0x0403_4b50))
-            output.appendLE(UInt16(20))
-            output.appendLE(UInt16(0x0800))
-            output.appendLE(item.method)
-            output.appendLE(item.time.time)
-            output.appendLE(item.time.date)
-            output.appendLE(item.crc)
-            output.appendLE(UInt32(item.payload.count))
-            output.appendLE(UInt32(item.size))
-            output.appendLE(UInt16(item.name.count))
-            output.appendLE(UInt16(0))
-            output.append(item.name)
-            output.append(item.payload)
-
-            central.appendLE(UInt32(0x0201_4b50))
-            central.appendLE(madeBy)
-            central.appendLE(UInt16(20))
-            central.appendLE(UInt16(0x0800))
-            central.appendLE(item.method)
-            central.appendLE(item.time.time)
-            central.appendLE(item.time.date)
-            central.appendLE(item.crc)
-            central.appendLE(UInt32(item.payload.count))
-            central.appendLE(UInt32(item.size))
-            central.appendLE(UInt16(item.name.count))
-            central.appendLE(UInt16(0))  // extra
-            central.appendLE(UInt16(0))  // comment
-            central.appendLE(UInt16(0))  // disk
-            central.appendLE(UInt16(0))  // internal attributes
-            central.appendLE(item.external)
-            central.appendLE(offset)
-            central.append(item.name)
-        }
-        let directoryOffset = UInt32(output.count)
-        output.append(central)
-        output.appendLE(UInt32(0x0605_4b50))
-        output.appendLE(UInt16(0))
-        output.appendLE(UInt16(0))
-        output.appendLE(UInt16(prepared.count))
-        output.appendLE(UInt16(prepared.count))
-        output.appendLE(UInt32(central.count))
-        output.appendLE(directoryOffset)
-        output.appendLE(UInt16(0))
-        return output
+        var names = NameChecker(options.names)
+        for entry in entries { try names.check(entry.name, isDirectory: entry.isDirectory) }
+        let output = ZIPDataOutput()
+        let writer = ZIPStreamWriter(to: output, options: options, checkingNames: false)
+        for entry in entries { try writer.add(entry) }
+        try writer.finish()
+        return output.data
     }
 
-    static func checkNames(_ entries: [Entry], rule: NameRule) throws {
-        switch rule {
-        case .generated:
-            var seen = Set<String>()
-            for entry in entries {
-                guard isGenerated(entry.name), seen.insert(entry.name.lowercased()).inserted else {
-                    throw ZIPError(.invalidEntry, "name is not a generated name or repeats", path: entry.name)
+    /// Checks names one at a time against the rule and all earlier names.
+    struct NameChecker {
+        private let rule: NameRule
+        private var seen = Set<String>()
+        private var paths = PathIndex(rule: .foldingCaseAndUnicode)
+
+        init(_ rule: NameRule) { self.rule = rule }
+
+        mutating func check(_ name: String, isDirectory: Bool) throws {
+            switch rule {
+            case .generated:
+                guard isGenerated(name), seen.insert(name.lowercased()).inserted else {
+                    throw ZIPError(.invalidEntry, "name is not a generated name or repeats", path: name)
                 }
-            }
-        case .portable:
-            var paths = PathIndex(rule: .foldingCaseAndUnicode)
-            for entry in entries {
-                let invalid = ZIPError(.invalidEntry, "name is not a portable path", path: entry.name)
-                guard entry.name.utf8.count < 0xFFFF, !entry.name.hasSuffix("/"),
-                    let components = try? EntryPath.components(of: entry.name, rule: .portable)
+            case .portable:
+                let invalid = ZIPError(.invalidEntry, "name is not a portable path", path: name)
+                guard name.utf8.count < 0xFFFF, !name.hasSuffix("/"),
+                    let components = try? EntryPath.components(of: name, rule: .portable)
                 else { throw invalid }
                 do {
-                    try paths.insert(components, isDirectory: entry.isDirectory, name: entry.name)
+                    try paths.insert(components, isDirectory: isDirectory, name: name)
                 } catch {
-                    throw ZIPError(.invalidEntry, "name collides with another entry", path: entry.name)
+                    throw ZIPError(.invalidEntry, "name collides with another entry", path: name)
                 }
-            }
-        case .unchecked:
-            for entry in entries where entry.name.utf8.count >= 0xFFFF {
-                throw ZIPError(.invalidEntry, "name is longer than 65 534 bytes", path: entry.name)
+            case .unchecked:
+                guard name.utf8.count < 0xFFFF else {
+                    throw ZIPError(.invalidEntry, "name is longer than 65 534 bytes", path: name)
+                }
             }
         }
     }

@@ -6,7 +6,7 @@ access and the contents of EPUB, DOCX or ODT stay with their owners.
 
 | Product | Needs | Use |
 |---|---|---|
-| `ZIPFormat` | Foundation only | Deterministic Store writer, the general writer, and the checked reader for stored entries. |
+| `ZIPFormat` | Foundation only | Deterministic Store writer, the general and the streaming writer, and the checked reader for stored entries. |
 | `ZIPDeflate` | `ZIPFormat`, system zlib | Deflate through zlib for reading and writing, and the `ZipArchive` facade that Swift-DocStudio's `ProjectArchive` offered. |
 
 ## Profiles
@@ -51,11 +51,35 @@ so `ProjectArchive` and `DocumentImport` can move to Swift-DocumentKit on top of
 locators, ZIP64 extra fields in central and local headers and 8-byte data
 descriptors, for archives and entries of 4 GiB and more and more than 65 535 entries.
 `ZIPLimits.zip64Archives` goes with it. Every ZIP64 value is checked against the
-classic fields it replaces. Writing ZIP64 is not supported.
+classic fields it replaces.
 
 ```swift
 let profile = ZIPReadProfile(limits: .zip64Archives, zip64: true).withDeflate()
 let reader = try ZIPReader(ZIPFileSource(url: exportURL), profile: profile)
+```
+
+Writers add ZIP64 only with `ZIPWriter.Options.zip64 = .whenNeeded`, and then only
+where a value needs it: entries of 4 GiB and more, entries that start past 4 GiB,
+and 65 535 entries or more. Smaller archives keep exactly the bytes of the default
+`.never`, which refuses anything larger.
+
+**Streaming writer** (`ZIPFormat`). `ZIPStreamWriter` writes entry by entry to a
+`ZIPOutput` (`ZIPFileOutput` for an open `FileHandle`, `ZIPDataOutput` in memory),
+so neither entries nor archive have to fit in memory. `add(_:)` writes the same bytes
+as `ZIPWriter.write`. `addFile(_:from:method:)` reads a `ZIPByteSource` in 64 KiB
+pieces and puts CRC and sizes in a data descriptor after the data; Deflate needs a
+compressor that streams, such as `ZlibDeflater`. Names are checked against all
+earlier entries; after an error the writer refuses further calls. Opening,
+protecting and placing the file stays with the caller.
+
+```swift
+var options = ZIPWriter.Options.storeAndDeflate
+options.zip64 = .whenNeeded
+options.maximumBytes = .max
+let writer = ZIPStreamWriter(to: ZIPFileOutput(handle), options: options)
+try writer.add(.file("mimetype", Data("application/epub+zip".utf8)))   // sizes in the local header
+try writer.addFile("media/film.mp4", from: ZIPFileSource(url: film))
+try writer.finish()
 ```
 
 ## What the reader checks
@@ -87,7 +111,7 @@ Symbolic links are reported as `.symbolicLink`; the facade skips them.
 
 ## Not supported
 
-Writing ZIP64, encryption, multi-part archives, compression methods other than Store
+Encryption, multi-part archives, compression methods other than Store
 and Deflate, reading archives that are still growing, and self-extracting archives
 with a prefix. The default profiles also refuse ZIP64.
 
@@ -106,7 +130,7 @@ with a prefix. The default profiles also refuse ZIP64.
 ```sh
 swift test                       # Linux and macOS
 Scripts/interop.sh               # Python zipfile and Info-ZIP in both directions, ZIP64 included
-ZIP_INTEROP_LARGE=1 Scripts/interop.sh -c release   # adds a 4.5 GiB ZIP64 entry
+ZIP_INTEROP_LARGE=1 Scripts/interop.sh -c release   # adds 4.5 GiB entries and a 4.3 GiB written archive
 swift format lint --strict --recursive Sources Tests Package.swift
 ```
 
