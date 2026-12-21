@@ -32,6 +32,7 @@ struct InteropTests {
                 ? ZIPReadProfile(limits: .zip64Archives, inflater: { try ZlibInflater() }, zip64: true)
                 : .storeAndDeflate
             let reader = try ZIPReader(ZIPFileSource(url: url), profile: profile)
+            try checkGrowingRead(url, profile: profile, entries: reader.entries.count, name: name)
             if let count = manifest["__count__"] as? Int {
                 #expect(reader.entries.count == count, "\(name)")
                 for entry in reader.entries {
@@ -169,5 +170,26 @@ private struct ZeroSource: ZIPByteSource {
     let count: UInt64
     func read(at offset: UInt64, length: Int) throws -> Data {
         Data(count: Int(min(UInt64(length), count - min(offset, count))))
+    }
+}
+
+/// Reads a foreign archive front to back in three growing steps, as a
+/// download would arrive, and expects the same entries as the full reader.
+/// Stored entries with a data descriptor can only be refused.
+private func checkGrowingRead(_ url: URL, profile: ZIPReadProfile, entries: Int, name: String) throws {
+    let full = try ZIPFileSource(url: url)
+    guard full.count < 1 << 30 else { return }
+    let data = try Data(contentsOf: url)
+    let growing = try ZIPGrowingReader(profile: profile)
+    do {
+        for cut in [data.count / 3, 2 * data.count / 3] { try growing.read(ZIPDataSource(data.prefix(cut))) }
+        let stop = try growing.read(full)
+        guard case .centralDirectory = stop else {
+            Issue.record("\(name): growing read stopped at \(stop)")
+            return
+        }
+        #expect(growing.checkpoint.entries == entries, "\(name)")
+    } catch let error as ZIPError where error.kind == .unsupported {
+        #expect(error.detail.contains("data descriptor"), "\(name): \(error)")
     }
 }

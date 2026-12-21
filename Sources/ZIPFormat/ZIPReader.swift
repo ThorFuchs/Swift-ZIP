@@ -356,7 +356,7 @@ private struct EndRecord {
     }
 }
 
-private struct ExtraFields {
+struct ExtraFields {
     var unicodePath: String?
     /// The ZIP64 extended information field.
     var zip64: Data?

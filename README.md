@@ -107,12 +107,31 @@ overwrite protection and atomic publication belong to Swift-DocumentKit.
 
 Names are UTF-8 when flagged, else the Info-ZIP Unicode path field when its CRC
 matches, else UTF-8 when valid (macOS and Info-ZIP omit the flag), else code page 437.
+**Growing archives** (`ZIPFormat`). `ZIPGrowingReader` reads an archive that is still
+being downloaded or written, front to back through its local headers. Each `read(_:into:)`
+delivers the entries that are complete so far and stops with `.needsMoreBytes(at:)` or,
+once all entries are read, `.centralDirectory(at:)`. The same profile applies: paths,
+collisions, limits, methods, ZIP64, sizes and CRC-32; for Deflate entries with a data
+descriptor the ratio and size limits are checked while unpacking. A `Codable` checkpoint
+(offset, counts, paths) lets another process continue. An entry that is cut off stays
+open with its sink and continues on the next call, so a large entry is unpacked once;
+`abandon()` aborts it. Stored entries with a data descriptor have no
+recognizable end and are refused, including those of `ZIPStreamWriter.addFile` with
+`.stored`; use `.deflate` there for archives that are read while they grow. When the archive is complete, check it with
+`ZIPReader`, which also sees the central directory.
+
+```swift
+let growing = try ZIPGrowingReader(profile: .storeAndDeflate)
+let stop = try growing.read(ZIPFileSource(url: partialURL)) { entry in MySink(entry.path) }
+saveCheckpoint(growing.checkpoint)
+```
+
 Symbolic links are reported as `.symbolicLink`; the facade skips them.
 
 ## Not supported
 
 Encryption, multi-part archives, compression methods other than Store
-and Deflate, reading archives that are still growing, and self-extracting archives
+and Deflate, stored entries with a data descriptor in growing archives, and self-extracting archives
 with a prefix. The default profiles also refuse ZIP64.
 
 ## Changes against Swift-DocStudio's ZipArchive
