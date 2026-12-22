@@ -32,12 +32,16 @@ fi
 if [ "${1:-}" = "--show-old-failure" ]; then
     log="$scratch/old.log"
     # A copy, so that no Package.resolved for the old revision stays behind.
-    cp -R "$clients/ZlibCollision" "$scratch/ZlibCollision"
+    cp -R "$clients/ZlibCollision" "$scratch/old-client"
     if ZIP_REVISION=2a82ad06ab477db921b193fbb0c259e3fd0efcbd swift build \
-        --package-path "$scratch/ZlibCollision" --scratch-path "$scratch/old" >"$log" 2>&1; then
+        --package-path "$scratch/old-client" --scratch-path "$scratch/old" >"$log" 2>&1; then
         echo "error: the revision before the rename was expected to fail" >&2
         exit 1
     fi
-    grep "conflicting name: 'CZlib" "$log"
+    if ! grep "conflicting name: 'CZlib" "$log"; then
+        echo "error: the revision before the rename fails for another reason:" >&2
+        cat "$log" >&2
+        exit 1
+    fi
     echo "The revision before the rename fails as reported."
 fi
