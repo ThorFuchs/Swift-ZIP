@@ -18,9 +18,10 @@ let package = Package(
         .target(name: "ZIPFormat"),
         .target(name: "ZIPTestSupport", dependencies: ["ZIPFormat"], path: "Tests/ZIPTestSupport"),
         .testTarget(name: "ZIPFormatTests", dependencies: ["ZIPFormat", "ZIPTestSupport"]),
-        // zlib ships with every Apple platform and Linux distribution.
-        .systemLibrary(name: "CZlib", providers: [.apt(["zlib1g-dev"]), .yum(["zlib-devel"])]),
-        .target(name: "ZIPDeflate", dependencies: ["ZIPFormat", "CZlib"]),
+        // zlib ships with every Apple platform and Linux distribution. Target names must be unique
+        // across a whole package graph, so the bridge is named after this package, not `CZlib`.
+        .systemLibrary(name: "CZIPDeflateZlib", providers: [.apt(["zlib1g-dev"]), .yum(["zlib-devel"])]),
+        .target(name: "ZIPDeflate", dependencies: ["ZIPFormat", "CZIPDeflateZlib"]),
         .testTarget(name: "ZIPDeflateTests", dependencies: ["ZIPDeflate", "ZIPFormat", "ZIPTestSupport"]),
     ],
     swiftLanguageModes: [.v6]

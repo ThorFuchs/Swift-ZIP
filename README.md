@@ -165,9 +165,14 @@ with a prefix. The default profiles also refuse ZIP64.
 
 ```sh
 swift test                       # Linux and macOS
+Scripts/check-clients.sh         # external packages for each product, and ZIPDeflate beside a `CZlib` target
 Scripts/interop.sh               # Python zipfile and Info-ZIP in both directions, ZIP64 included
 ZIP_INTEROP_LARGE=1 Scripts/interop.sh -c release   # adds 4.5 GiB entries and a 4.3 GiB written archive
-swift format lint --strict --recursive Sources Tests Package.swift
+swift format lint --strict --recursive Sources Tests Clients Package.swift
 ```
+
+The zlib bridge is an internal target named `CZIPDeflateZlib`, because SwiftPM wants target names to be unique
+across a whole package graph. [Docs/Release.md](Docs/Release.md) proposes the first version and lists what it
+supports.
 
 See [Docs/Provenance.md](Docs/Provenance.md) for the sources this package was built from.
