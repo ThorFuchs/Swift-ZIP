@@ -93,7 +93,8 @@ struct AsyncGrowingReaderTests {
         let stop = try await growing.read(source) { await recorder.make($0) }
         let reader = try ZIPReader(data: archive, profile: .storeAndDeflate)
         let completed = await recorder.completed
-        #expect(stop == .centralDirectory(at: try #require(completed.last).nextOffset))
+        let last = try #require(completed.last)
+        #expect(stop == .centralDirectory(at: last.nextOffset))
         #expect(await recorder.finished["export/chat.json"] == text)
         #expect(await recorder.finished["export/media.bin"] == noise.bytes)
         #expect(await recorder.finished["export/stored.bin"] == noise.bytes)
