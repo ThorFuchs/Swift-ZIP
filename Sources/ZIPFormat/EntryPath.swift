@@ -19,13 +19,29 @@ public enum ZIPCollisionRule: Sendable, Hashable {
     /// Paths that differ only in letter case or Unicode normalization collide,
     /// as they would on the default macOS and Windows file systems.
     case foldingCaseAndUnicode
+    /// Nothing collides here: the caller finds collisions itself, for example
+    /// when it creates each file only if it doesn't exist. Growing readers
+    /// then keep no paths, so their checkpoints stay small.
+    case unchecked
+}
+
+/// How names are decoded that are neither flagged as UTF-8 nor have a valid
+/// Info-ZIP Unicode path field.
+public enum ZIPLegacyNameRule: Sendable, Hashable {
+    /// UTF-8 when the bytes are valid UTF-8, because macOS and Info-ZIP omit
+    /// the flag, else code page 437.
+    case detectUTF8
+    /// Always code page 437, as the ZIP specification says.
+    case codePage437
 }
 
 enum EntryPath {
     /// Decodes an entry name: UTF-8 when flagged, else the Info-ZIP Unicode
     /// path field when its CRC matches, else UTF-8 when the bytes are valid
     /// (macOS and Info-ZIP omit the flag), else IBM code page 437.
-    static func decode(_ raw: Data, utf8Flag: Bool, unicodePath: String?, at offset: UInt64) throws -> String {
+    static func decode(_ raw: Data, utf8Flag: Bool, unicodePath: String?, legacy: ZIPLegacyNameRule, at offset: UInt64)
+        throws -> String
+    {
         if utf8Flag {
             guard let name = String(data: raw, encoding: .utf8) else {
                 throw ZIPError.corrupt("entry name is flagged UTF-8 but is not", at: offset)
@@ -33,7 +49,7 @@ enum EntryPath {
             return name
         }
         if let unicodePath { return unicodePath }
-        if let name = String(data: raw, encoding: .utf8) { return name }
+        if legacy == .detectUTF8, let name = String(data: raw, encoding: .utf8) { return name }
         var scalars = String.UnicodeScalarView()
         for byte in raw {
             scalars.append(byte < 0x80 ? Unicode.Scalar(byte) : cp437High[Int(byte - 0x80)])
@@ -69,7 +85,7 @@ enum EntryPath {
 
     static func key(_ component: Substring, rule: ZIPCollisionRule) -> String {
         switch rule {
-        case .exact: String(component)
+        case .exact, .unchecked: String(component)
         case .foldingCaseAndUnicode: String(component).precomposedStringWithCanonicalMapping.lowercased()
         }
     }
@@ -95,6 +111,7 @@ struct PathIndex {
 
     /// Records a path; throws ``ZIPError/Kind/collision`` when it clashes.
     mutating func insert(_ components: [Substring], isDirectory: Bool, name: String) throws {
+        guard rule != .unchecked else { return }
         let collision = ZIPError(.collision, "entry collides with another entry", path: name)
         var current = 0
         for component in components {

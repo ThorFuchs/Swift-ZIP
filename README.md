@@ -91,7 +91,7 @@ local header before any content, and refuses the archive with a `ZIPError` whose
 | Check | Kind |
 |---|---|
 | End record found exactly at the end, directory bounds, record count and size agree | `corrupt` |
-| ZIP64 outside a ZIP64 profile (locator, sentinels, extra field), encryption (flags, AES, strong encryption), multi-part and spanned archives, methods other than Store and Deflate, unknown flags | `unsupported` |
+| ZIP64 outside a ZIP64 profile (locator, sentinels, extra field), encryption (flags, AES, strong encryption), multi-part and spanned archives, methods other than Store and Deflate, unknown flags or versions in either header, devices, pipes and sockets | `unsupported` |
 | Local header agrees with the directory: name, method, descriptor flag, CRC-32 and sizes; data descriptors with or without signature | `corrupt` |
 | Entries that overlap or share bytes, the technique of non-recursive zip bombs | `corrupt` |
 | Absolute paths, drive letters, `..`, control characters; with `.portable` also `\`, `:`, empty and `.` components | `unsafePath` |
@@ -107,6 +107,10 @@ overwrite protection and atomic publication belong to Swift-DocumentKit.
 
 Names are UTF-8 when flagged, else the Info-ZIP Unicode path field when its CRC
 matches, else UTF-8 when valid (macOS and Info-ZIP omit the flag), else code page 437.
+`profile.legacyNames = .codePage437` skips the UTF-8 guess, for callers that already
+stored names decoded that way. `profile.collisions = .unchecked` leaves collisions to
+the caller, for example when it creates each file only if it doesn't exist.
+
 **Growing archives** (`ZIPFormat`). `ZIPGrowingReader` reads an archive that is still
 being downloaded or written, front to back through its local headers. Each `read(_:into:)`
 delivers the entries that are complete so far and stops with `.needsMoreBytes(at:)` or,
@@ -116,8 +120,9 @@ descriptor the ratio and size limits are checked while unpacking. A `Codable` ch
 (offset, counts, paths) lets another process continue. An entry that is cut off stays
 open with its sink and continues on the next call, so a large entry is unpacked once;
 `abandon()` aborts it. Stored entries with a data descriptor have no
-recognizable end and are refused, including those of `ZIPStreamWriter.addFile` with
-`.stored`; use `.deflate` there for archives that are read while they grow. When the archive is complete, check it with
+recognizable end unless the local header names their size. Without it they are refused,
+including those of `ZIPStreamWriter.addFile` with `.stored`; use `.deflate` there for
+archives that are read while they grow. When the archive is complete, check it with
 `ZIPReader`, which also sees the central directory.
 
 ```swift
@@ -126,12 +131,24 @@ let stop = try growing.read(ZIPFileSource(url: partialURL)) { entry in MySink(en
 saveCheckpoint(growing.checkpoint)
 ```
 
+`ZIPAsyncGrowingReader` does the same with a `ZIPAsyncByteSource` and
+`ZIPAsyncEntrySink`s, such as actors. It waits for each sink call before it unpacks
+more, and holds at most 64 KiB of input and about 1 MiB of output. `finish(_:)` gets a
+`ZIPCompletedEntry` with the checked CRC-32, sizes and the offset after the entry, and
+the next entry starts only when it returned. A stop with `.needsMoreBytes` names the
+archive size from which another read can get further, when the headers tell.
+
+```swift
+let growing = try ZIPAsyncGrowingReader(profile: .storeAndDeflate)
+let stop = try await growing.read(download) { entry in await store.sink(for: entry) }
+```
+
 Symbolic links are reported as `.symbolicLink`; the facade skips them.
 
 ## Not supported
 
 Encryption, multi-part archives, compression methods other than Store
-and Deflate, stored entries with a data descriptor in growing archives, and self-extracting archives
+and Deflate, stored entries of unknown size in growing archives, and self-extracting archives
 with a prefix. The default profiles also refuse ZIP64.
 
 ## Changes against Swift-DocStudio's ZipArchive

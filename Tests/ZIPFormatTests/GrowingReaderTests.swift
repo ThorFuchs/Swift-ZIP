@@ -110,6 +110,87 @@ struct GrowingReaderTests {
             errorKind { try ZIPGrowingReader(profile: zip64).read(ZIPDataSource(RawArchive([wide]).build())) } == nil)
     }
 
+    @Test func readsAStoredEntryWithADescriptorWhenItsSizeIsKnown() throws {
+        for descriptor in [RawEntry.Descriptor.signed, .unsigned] {
+            var stored = RawEntry("a.txt", Data("text".utf8))
+            stored.descriptor = descriptor
+            stored.localCompressedSize = 4
+            let growing = try ZIPGrowingReader()
+            let collector = Collector()
+            try growing.read(ZIPDataSource(RawArchive([stored, RawEntry("b", Data())]).build()), into: collector.sink)
+            #expect(collector.finished == ["a.txt": Data("text".utf8), "b": Data()])
+        }
+        var wrong = RawEntry("a.txt", Data("text".utf8))
+        wrong.descriptor = .wrong
+        wrong.localCompressedSize = 4
+        #expect(errorKind { try ZIPGrowingReader().read(ZIPDataSource(RawArchive([wrong]).build())) } == .corrupt)
+    }
+
+    @Test func readsADescriptorWhoseCRCEqualsTheSignature() throws {
+        // CRC-32 of these bytes is 0x08074b50.
+        for descriptor in [RawEntry.Descriptor.signed, .unsigned] {
+            var stored = RawEntry("a.bin", Data([172, 10, 122, 213]))
+            stored.descriptor = descriptor
+            stored.localCompressedSize = 4
+            let archive = RawArchive([stored]).build()
+            #expect(CRC32.checksum(stored.payload) == 0x0807_4b50)
+            #expect(try ZIPReader(data: archive).entries.count == 1)
+            for cut in 0...stored.localRecord().count {
+                let growing = try ZIPGrowingReader()
+                let stop = try growing.read(ZIPDataSource(archive.prefix(cut)))
+                #expect(stop == .needsMoreBytes(at: growing.checkpoint.offset))
+                #expect(growing.checkpoint.entries == (cut == stored.localRecord().count ? 1 : 0))
+            }
+        }
+    }
+
+    @Test func survivesSizesPastTheEndOfTheAddressSpace() {
+        var entry = RawEntry("a.txt", Data("text".utf8))
+        entry.size = .max
+        entry.compressedSize = .max
+        entry.localExtra = extraField(1, Data(repeating: 0xFF, count: 16))
+        let archive = RawArchive([entry]).build()
+        let zip64 = ZIPReadProfile(limits: .zip64Archives, zip64: true)
+        #expect(errorKind { try ZIPGrowingReader(profile: zip64).read(ZIPDataSource(archive)) } == .corrupt)
+    }
+
+    @Test func readsAZIP64FieldWithOnlyTheMarkedSize() throws {
+        for marksSize in [true, false] {
+            var entry = RawEntry("a.txt", Data("text".utf8))
+            if marksSize { entry.localSize = .max } else { entry.localCompressedSize = .max }
+            var size = Data()
+            size.le64(4)
+            entry.localExtra = extraField(1, size)
+            let archive = RawArchive([entry]).build()
+            let profile = ZIPReadProfile(limits: .zip64Archives, zip64: true)
+            let growing = try ZIPGrowingReader(profile: profile)
+            try growing.read(ZIPDataSource(archive))
+            #expect(growing.checkpoint.unpackedBytes == 4)
+            #expect(try ZIPReader(data: archive, profile: profile).entries[0].size == 4)
+        }
+    }
+
+    @Test func leavesCollisionsAndLegacyNamesToTheProfile() throws {
+        var profile = ZIPReadProfile(collisions: .unchecked)
+        let twins = RawArchive([RawEntry("a", Data()), RawEntry("a", Data())]).build()
+        let growing = try ZIPGrowingReader(profile: profile)
+        try growing.read(ZIPDataSource(twins))
+        #expect(growing.checkpoint.entries == 2 && growing.checkpoint.paths.isEmpty)
+
+        var umlaut = RawEntry("Ü.png", Data())
+        umlaut.flags = 0
+        let archive = RawArchive([umlaut]).build()
+        #expect(try ZIPReader(data: archive, profile: profile).entries[0].path == "Ü.png")
+        profile.legacyNames = .codePage437
+        #expect(try ZIPReader(data: archive, profile: profile).entries[0].path == "├£.png")
+        var names: [String] = []
+        try ZIPGrowingReader(profile: profile).read(ZIPDataSource(archive)) { entry in
+            names.append(entry.path)
+            return nil
+        }
+        #expect(names == ["├£.png"])
+    }
+
     @Test func refusesDamage() throws {
         var bad = RawEntry("a.txt", Data("text".utf8))
         bad.crc = 1

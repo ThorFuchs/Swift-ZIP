@@ -95,6 +95,8 @@ public struct ZIPReadProfile: Sendable {
     public var paths: ZIPPathRule
     /// Which paths count as the same.
     public var collisions: ZIPCollisionRule
+    /// How names without a UTF-8 flag are decoded.
+    public var legacyNames: ZIPLegacyNameRule = .detectUTF8
     /// Size bounds.
     public var limits: ZIPLimits
     /// Makes a decompressor for each Deflate entry; `nil` refuses Deflate.

@@ -27,6 +27,8 @@ public struct RawEntry: Sendable {
     /// Overrides in the local header only.
     public var localCRC: UInt32?
     public var localSize: UInt32?
+    public var localCompressedSize: UInt32?
+    public var localVersionNeeded: UInt16?
     public var descriptor: Descriptor?
     /// Writes sizes and offset as ZIP64: sentinels plus ZIP64 extra fields,
     /// and 8-byte sizes in the data descriptor.
@@ -61,7 +63,7 @@ public struct RawEntry: Sendable {
         var out = Data()
         let name = localName ?? self.name
         out.le32(0x0403_4b50)
-        out.le16(versionNeeded)
+        out.le16(localVersionNeeded ?? versionNeeded)
         out.le16(localFlags ?? effectiveFlags)
         out.le16(localMethod ?? method)
         out.le16(0)
@@ -77,7 +79,7 @@ public struct RawEntry: Sendable {
             out.le32(0xFFFF_FFFF)
             out.le32(0xFFFF_FFFF)
         } else {
-            out.le32(deferred ? 0 : effectiveCompressed)
+            out.le32(localCompressedSize ?? (deferred ? 0 : effectiveCompressed))
             out.le32(localSize ?? (deferred ? 0 : effectiveSize))
         }
         out.le16(UInt16(name.count))
