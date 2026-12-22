@@ -293,4 +293,32 @@ struct ReaderNameTests {
         deep.maximumPathDepth = 3
         #expect(kind(archive([RawEntry("a/b/c/d", Data())]), profile: ZIPReadProfile(limits: deep)) == .limitExceeded)
     }
+
+    @Test func checksFeaturesOfTheLocalHeaderToo() throws {
+        func kind(_ change: (inout RawEntry) -> Void) -> ZIPError.Kind? {
+            var entry = RawEntry("a.txt", Data("text".utf8))
+            change(&entry)
+            do {
+                _ = try ZIPReader(data: RawArchive([entry]).build())
+                return nil
+            } catch { return (error as? ZIPError)?.kind }
+        }
+        #expect(kind { _ in } == nil)
+        #expect(kind { $0.localFlags = 0x0800 | 0x0020 } == .unsupported)
+        #expect(kind { $0.localVersionNeeded = 63 } == .unsupported)
+        for type: UInt32 in [0o010000, 0o020000, 0o060000, 0o140000] {
+            #expect(
+                kind {
+                    $0.madeBy = 3 << 8 | 20
+                    $0.external = (type | 0o644) << 16
+                } == .unsupported)
+        }
+    }
+
+    @Test func tellsWhereLocalHeadersStart() throws {
+        let first = RawEntry("a.txt", Data("text".utf8))
+        let archive = RawArchive([first, RawEntry("b.txt", Data())]).build()
+        let offsets = try ZIPReader(data: archive).entries.map(\.localHeaderOffset)
+        #expect(offsets == [0, UInt64(first.localRecord().count)])
+    }
 }

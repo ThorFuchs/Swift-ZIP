@@ -42,6 +42,8 @@ public struct ZIPEntry: Sendable, Hashable {
     public let externalAttributes: UInt32
     /// The position in the central directory.
     public let index: Int
+    /// The offset of the entry's local header.
+    public let localHeaderOffset: UInt64
     let dataOffset: UInt64
 
     /// The Unix mode, when a Unix or macOS tool wrote the entry.
@@ -356,6 +358,35 @@ private struct EndRecord {
     }
 }
 
+/// Refuses general-purpose flags and ZIP versions that no method here needs.
+func checkFeatures(
+    flags: UInt16, versionNeeded: UInt16, method: ZIPCompressionMethod, path: String, at offset: UInt64
+) throws {
+    let allowed: UInt16 = 0x0808 | (method == .deflate ? 0x0006 : 0)
+    guard flags & ~allowed == 0 else {
+        throw ZIPError.unsupported("general-purpose flags 0x\(String(flags, radix: 16))", path: path, at: offset)
+    }
+    guard versionNeeded & 0xFF <= 45 else {
+        throw ZIPError.unsupported("needs ZIP version \(versionNeeded & 0xFF)", path: path, at: offset)
+    }
+}
+
+/// The sizes of a local header whose ZIP64 field replaces those marked as
+/// ZIP64. The field should carry both sizes, unpacked first, but some tools
+/// write only the marked one.
+func localZIP64Sizes(
+    _ field: Data, compressed: UInt32, size: UInt32, path: String, at offset: UInt64
+) throws -> (compressed: UInt64, size: UInt64) {
+    var values = FieldReader(field, at: offset)
+    let both = values.remaining >= 16
+    guard both || (values.remaining >= 8 && (compressed != .max || size != .max)) else {
+        throw ZIPError.corrupt("ZIP64 field lacks a size", path: path, at: offset)
+    }
+    let wideSize = both || size == .max ? try values.u64() : UInt64(size)
+    let wideCompressed = both || compressed == .max ? try values.u64() : UInt64(compressed)
+    return (wideCompressed, wideSize)
+}
+
 struct ExtraFields {
     var unicodePath: String?
     /// The ZIP64 extended information field.
@@ -490,17 +521,11 @@ private struct CentralRecord {
                 method = .deflate
             default: throw ZIPError.unsupported("compression method \(methodCode)", path: lossyName, at: cursor)
             }
-            let allowedFlags: UInt16 = 0x0808 | (method == .deflate ? 0x0006 : 0)
-            guard flags & ~allowedFlags == 0 else {
-                throw ZIPError.unsupported(
-                    "general-purpose flags 0x\(String(flags, radix: 16))", path: lossyName, at: cursor)
-            }
-            guard needed & 0xFF <= 45 else {
-                throw ZIPError.unsupported("needs ZIP version \(needed & 0xFF)", path: lossyName, at: cursor)
-            }
+            try checkFeatures(flags: flags, versionNeeded: needed, method: method, path: lossyName, at: cursor)
 
             let name = try EntryPath.decode(
-                rawName, utf8Flag: flags & 0x0800 != 0, unicodePath: fields.unicodePath, at: cursor)
+                rawName, utf8Flag: flags & 0x0800 != 0, unicodePath: fields.unicodePath, legacy: profile.legacyNames,
+                at: cursor)
             let components = try EntryPath.components(of: name, rule: profile.paths)
             let pathBytes = components.reduce(max(components.count - 1, 0)) { $0 + $1.utf8.count }
             guard pathBytes <= limits.maximumPathBytes, components.count <= limits.maximumPathDepth else {
@@ -508,7 +533,11 @@ private struct CentralRecord {
             }
             let isDirectory = name.hasSuffix("/") || (profile.paths == .normalizing && name.hasSuffix("\\"))
             let host = madeBy >> 8
-            let isLink = !isDirectory && (host == 3 || host == 19) && (external >> 16) & 0o170000 == 0o120000
+            let fileType = host == 3 || host == 19 ? (external >> 16) & 0o170000 : 0
+            let isLink = !isDirectory && fileType == 0o120000
+            guard [0, 0o100000, 0o040000, 0o120000].contains(fileType) else {
+                throw ZIPError.unsupported("device, pipe or socket entry", path: name, at: cursor)
+            }
             if isDirectory, uncompressedSize != 0 {
                 throw ZIPError.corrupt("folder entry has contents", path: name, at: cursor)
             }
@@ -542,7 +571,8 @@ private struct CentralRecord {
                     name: name, path: components.joined(separator: "/"),
                     kind: isDirectory ? .directory : isLink ? .symbolicLink : .file, method: method, crc32: crc,
                     compressedSize: compressedSize, size: size, modified: ZIPDOSDateTime(time: time, date: date),
-                    versionMadeBy: madeBy, externalAttributes: external, index: index, dataOffset: 0)
+                    versionMadeBy: madeBy, externalAttributes: external, index: index,
+                    localHeaderOffset: localHeaderOffset, dataOffset: 0)
             }
             records.append(record)
             cursor += 46 + UInt64(variable)
@@ -571,7 +601,7 @@ extension [CentralRecord] {
             guard try fixed.u32() == Signature.local else {
                 throw ZIPError.corrupt("bad local header signature", path: name, at: offset)
             }
-            try fixed.skip(2)
+            let needed = try fixed.u16()
             let flags = try fixed.u16()
             let method = try fixed.u16()
             try fixed.skip(4)
@@ -596,22 +626,20 @@ extension [CentralRecord] {
                 throw ZIPError.unsupported("ZIP64 entry", path: name, at: offset)
             }
             let localName = try EntryPath.decode(
-                rawName, utf8Flag: flags & 0x0800 != 0, unicodePath: fields.unicodePath, at: offset)
+                rawName, utf8Flag: flags & 0x0800 != 0, unicodePath: fields.unicodePath, legacy: profile.legacyNames,
+                at: offset)
             guard method == record.method.rawValue, (flags ^ record.flags) & 0x0008 == 0,
                 (try? EntryPath.components(of: localName, rule: profile.paths)) == record.components
             else {
                 throw ZIPError.corrupt("local header differs from the central directory", path: name, at: offset)
             }
+            try checkFeatures(flags: flags, versionNeeded: needed, method: record.method, path: name, at: offset)
             let usesDescriptor = flags & 0x0008 != 0
             // A local ZIP64 field carries both sizes, unpacked first, when either is marked.
             var localSizes = (compressed: UInt64(compressed), size: UInt64(uncompressed))
             if let zip64 = fields.zip64, compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF {
-                var replacement = FieldReader(zip64, at: offset)
-                guard replacement.remaining >= 16 else {
-                    throw ZIPError.corrupt("ZIP64 field lacks a size", path: name, at: offset)
-                }
-                localSizes.size = try replacement.u64()
-                localSizes.compressed = try replacement.u64()
+                localSizes = try localZIP64Sizes(
+                    zip64, compressed: compressed, size: uncompressed, path: name, at: offset)
             } else if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF {
                 guard profile.zip64 else { throw ZIPError.unsupported("ZIP64 entry", path: name, at: offset) }
                 throw ZIPError.corrupt("ZIP64 sizes without a ZIP64 field", path: name, at: offset)
@@ -639,7 +667,7 @@ extension [CentralRecord] {
                     name: entry.name, path: entry.path, kind: entry.kind, method: entry.method, crc32: entry.crc32,
                     compressedSize: entry.compressedSize, size: entry.size, modified: entry.modified,
                     versionMadeBy: entry.versionMadeBy, externalAttributes: entry.externalAttributes,
-                    index: publicIndex, dataOffset: dataOffset)
+                    index: publicIndex, localHeaderOffset: offset, dataOffset: dataOffset)
                 publicIndex += 1
             }
         }
