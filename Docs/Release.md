@@ -6,7 +6,8 @@ owner; nothing here publishes it.
 ## What to tag
 
 The merge commit of the pull request that added this file, after its CI passed on `main`. The candidate is
-`42114b78ffdb5ac052150d1902b91d7f836b773e`: later commits of that pull request only add documentation.
+`42114b78ffdb5ac052150d1902b91d7f836b773e`: later commits of that pull request only change
+documentation and `Scripts/check-clients.sh`.
 Check before tagging that the sources are still the candidate's:
 
 ```sh
