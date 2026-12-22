@@ -1,4 +1,4 @@
-import CZlib
+import CZIPDeflateZlib
 import Foundation
 import ZIPFormat
 
@@ -106,7 +106,7 @@ public struct ZlibDeflater: ZIPCompressor {
                 stream.avail_in = uInt(input.count)
                 stream.next_out = out.baseAddress!.assumingMemoryBound(to: Bytef.self)
                 stream.avail_out = uInt(out.count)
-                return CZlib.deflate(&stream, Z_FINISH)
+                return CZIPDeflateZlib.deflate(&stream, Z_FINISH)
             }
         }
         guard status == Z_STREAM_END else { throw ZIPError(.corrupt, "zlib could not compress the entry") }
@@ -181,7 +181,7 @@ public final class ZlibDeflateStream: ZIPCompressionStream {
         return buffer.withUnsafeMutableBytes { out in
             stream.pointee.next_out = out.baseAddress!.assumingMemoryBound(to: Bytef.self)
             stream.pointee.avail_out = uInt(out.count)
-            let status = CZlib.deflate(stream, flush)
+            let status = CZIPDeflateZlib.deflate(stream, flush)
             return (out.count - Int(stream.pointee.avail_out), status)
         }
     }

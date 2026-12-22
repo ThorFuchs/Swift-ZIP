@@ -22,10 +22,12 @@ jobs:
         with:
           persist-credentials: false
       - run: apt-get update && apt-get install -y --no-install-recommends zlib1g-dev python3 zip unzip
-      - run: swift format lint --strict --recursive Sources Tests Package.swift
+      - run: swift format lint --strict --recursive Sources Tests Clients Package.swift
       - run: swift test
       - name: Interoperability with Python zipfile and Info-ZIP
         run: Scripts/interop.sh
+      - name: External clients, and the CZlib collision before the rename
+        run: Scripts/check-clients.sh --show-old-failure
 
   linux-minimum:
     name: Linux / Swift 6.0 (tools version)
@@ -39,6 +41,8 @@ jobs:
           persist-credentials: false
       - run: apt-get update && apt-get install -y --no-install-recommends zlib1g-dev
       - run: swift test
+      - name: External clients
+        run: Scripts/check-clients.sh
 
   macos:
     name: macOS / Xcode 27.2
@@ -53,6 +57,8 @@ jobs:
       - run: swift test
       - name: Interoperability with Python zipfile and Info-ZIP
         run: Scripts/interop.sh
+      - name: External clients, and the CZlib collision before the rename
+        run: Scripts/check-clients.sh --show-old-failure
       - name: Build for iOS
         run: |
           xcodebuild build -scheme Swift-ZIP-Package -destination 'generic/platform=iOS' \
