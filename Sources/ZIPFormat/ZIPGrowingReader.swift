@@ -22,6 +22,8 @@ public struct ZIPLocalEntry: Sendable, Hashable {
     public let crc32: UInt32?
     public let compressedSize: UInt64?
     public let size: UInt64?
+    /// The general-purpose flags of the local header, to compare with other records.
+    public let flags: UInt16
     /// Whether a data descriptor follows the bytes.
     public let usesDataDescriptor: Bool
     /// Whether the local header has a ZIP64 field.

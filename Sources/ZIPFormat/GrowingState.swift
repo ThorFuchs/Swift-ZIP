@@ -307,7 +307,8 @@ final class LocalHeader {
             : ZIPLocalEntry(
                 name: name, path: parts.joined(separator: "/"), isDirectory: isDirectory, method: method,
                 modified: ZIPDOSDateTime(time: time, date: date), offset: offset, crc32: crc32,
-                compressedSize: compressedSize, size: size, usesDataDescriptor: usesDescriptor, usesZIP64: zip64)
+                compressedSize: compressedSize, size: size, flags: flags, usesDataDescriptor: usesDescriptor,
+                usesZIP64: zip64)
     }
 }
 

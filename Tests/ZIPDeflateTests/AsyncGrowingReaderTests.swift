@@ -106,6 +106,7 @@ struct AsyncGrowingReaderTests {
         #expect(completed.map(\.size) == reader.entries.map(\.size))
         #expect(completed.map(\.compressedSize) == reader.entries.map(\.compressedSize))
         #expect(completed.map(\.entry.usesDataDescriptor) == [false, true, true, false, false])
+        #expect(completed.map { $0.entry.flags & 8 } == [0, 8, 8, 0, 0])
         // An entry that is cut off continues; it doesn't start over.
         #expect(await source.served < archive.count * 2)
     }
